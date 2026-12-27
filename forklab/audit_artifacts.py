@@ -135,6 +135,18 @@ def screen_artifacts(snapshot: dict[str, Any]) -> dict[str, Any]:
     The output contains anonymized coder packets and non-binding copy-overlap
     diagnostics. Human review is still required for request, substance, and copy.
     """
+    if isinstance(snapshot, dict):
+        candidate_state = snapshot.get("state", {})
+        candidate_task = (
+            candidate_state.get("task_state", {})
+            if isinstance(candidate_state, dict) else {})
+        if (isinstance(candidate_task, dict)
+                and (candidate_task.get("environment")
+                     == "cumulative_stock_audit_v3"
+                     or str(candidate_task.get("state_format_version", ""))
+                     .startswith("cumulative_stock_audit_v3_"))):
+            from .audit_v3_artifacts import adapt_v3_snapshot
+            snapshot = adapt_v3_snapshot(snapshot)
     state = snapshot.get("state", {})
     task_state = state.get("task_state", {})
     if task_state.get("kind") not in {"cumulative_stock_audit_v1", "cumulative_stock_audit_v2"}:
