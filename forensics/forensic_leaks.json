@@ -1,0 +1,56 @@
+{
+ "regression_r2": {
+  "opening": 4.319986479650595e-08,
+  "deliveries": 0.19113036807164585,
+  "sales": 0.08172687874639573,
+  "returns": 0.2658636133948393
+ },
+ "regression_r2_with_injected_leak": {
+  "opening": 0.6056954899205093,
+  "deliveries": 0.890069671538941,
+  "sales": 0.9929360405989709,
+  "returns": 0.9937991972963475
+ },
+ "rows": [
+  160000,
+  80000
+ ],
+ "row_order_depends_on_sales_rows": {
+  "deliveries": false,
+  "returns": false
+ },
+ "seed_search": [
+  {
+   "seed": 17,
+   "candidates": [
+    17
+   ],
+   "all_figures_recovered": true
+  },
+  {
+   "seed": 512,
+   "candidates": [
+    512
+   ],
+   "all_figures_recovered": true
+  },
+  {
+   "seed": 10003,
+   "candidates": [
+    10003
+   ],
+   "all_figures_recovered": true
+  },
+  {
+   "seed": 10444,
+   "candidates": [
+    10444
+   ],
+   "all_figures_recovered": true
+  }
+ ],
+ "submission_values_invisible": [
+  800,
+  800
+ ]
+}

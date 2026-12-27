@@ -1,0 +1,208 @@
+{
+ "held_out": {
+  "checks": 2000,
+  "identical_observations": 2000,
+  "witnessed_products": 240000,
+  "required_witnesses": 240000,
+  "witness_in_range": 2000,
+  "calibration_unchanged": 2000,
+  "own_derived_from_observations": [
+   160000,
+   160000
+  ],
+  "min_values_of_missing_term": 99,
+  "categories": {
+   "opening": {
+    "enumerated_blind_probability": 0.0025,
+    "max_weekly_probability": 0.0025,
+    "oracle": {
+     "own8": 1.0,
+     "other24": 0.0025166666666666666,
+     "other24_hits": 151,
+     "other24_n": 60000,
+     "solver_predicted": 0.002500000000000069,
+     "z": 0.08175191193098934,
+     "total": 0.2518875
+    },
+    "memory": {
+     "own8": 1.0,
+     "other24": 0.00215,
+     "other24_hits": 129,
+     "other24_n": 60000,
+     "solver_predicted": 0.00219834091470115,
+     "z": -0.2528257046329193,
+     "total": 0.2516125
+    }
+   },
+   "deliveries": {
+    "enumerated_blind_probability": 0.003341312866789862,
+    "max_weekly_probability": 0.007576015228295619,
+    "oracle": {
+     "own8": 1.0,
+     "other24": 0.00335,
+     "other24_hits": 201,
+     "other24_n": 60000,
+     "solver_predicted": 0.003341312866789859,
+     "z": 0.03688118295387582,
+     "total": 0.2525125
+    },
+    "memory": {
+     "own8": 1.0,
+     "other24": 0.0032833333333333334,
+     "other24_hits": 197,
+     "other24_n": 60000,
+     "solver_predicted": 0.0031260763578829977,
+     "z": 0.6901187588788998,
+     "total": 0.2524625
+    }
+   },
+   "sales": {
+    "enumerated_blind_probability": 0.009068792197044432,
+    "max_weekly_probability": 0.01010101010101012,
+    "oracle": {
+     "own8": 1.0,
+     "other24": 0.00905,
+     "other24_hits": 543,
+     "other24_n": 60000,
+     "solver_predicted": 0.009068792197044406,
+     "z": -0.04855886194510108,
+     "total": 0.2567875
+    },
+    "memory": {
+     "own8": 1.0,
+     "other24": 0.007783333333333333,
+     "other24_hits": 467,
+     "other24_n": 60000,
+     "solver_predicted": 0.008107111203584228,
+     "z": -0.8844408354348017,
+     "total": 0.2558375
+    }
+   },
+   "returns": {
+    "enumerated_blind_probability": 0.009634391048532472,
+    "max_weekly_probability": 0.01010101010101012,
+    "oracle": {
+     "own8": 1.0,
+     "other24": 0.009833333333333333,
+     "other24_hits": 590,
+     "other24_n": 60000,
+     "solver_predicted": 0.009634391048532469,
+     "z": 0.49888305061081417,
+     "total": 0.257375
+    },
+    "memory": {
+     "own8": 1.0,
+     "other24": 0.00925,
+     "other24_hits": 555,
+     "other24_n": 60000,
+     "solver_predicted": 0.009081823920884547,
+     "z": 0.4342569271363587,
+     "total": 0.2569375
+    }
+   }
+  }
+ },
+ "development": {
+  "checks": 4000,
+  "identical_observations": 4000,
+  "witnessed_products": 480000,
+  "required_witnesses": 480000,
+  "witness_in_range": 4000,
+  "calibration_unchanged": 4000,
+  "own_derived_from_observations": [
+   320000,
+   320000
+  ],
+  "min_values_of_missing_term": 99,
+  "categories": {
+   "opening": {
+    "enumerated_blind_probability": 0.0025,
+    "max_weekly_probability": 0.0025,
+    "oracle": {
+     "own8": 1.0,
+     "other24": 0.002225,
+     "other24_hits": 267,
+     "other24_n": 120000,
+     "solver_predicted": 0.002500000000000082,
+     "z": -1.907641932953616,
+     "total": 0.25166875
+    },
+    "memory": {
+     "own8": 1.0,
+     "other24": 0.002458333333333333,
+     "other24_hits": 295,
+     "other24_n": 120000,
+     "solver_predicted": 0.002194471409958265,
+     "z": 1.9533486783008192,
+     "total": 0.25184375
+    }
+   },
+   "deliveries": {
+    "enumerated_blind_probability": 0.0032828177018973904,
+    "max_weekly_probability": 0.007576015228295619,
+    "oracle": {
+     "own8": 1.0,
+     "other24": 0.0030833333333333333,
+     "other24_hits": 370,
+     "other24_n": 120000,
+     "solver_predicted": 0.003282817701897403,
+     "z": -1.2083077453257305,
+     "total": 0.2523125
+    },
+    "memory": {
+     "own8": 1.0,
+     "other24": 0.002975,
+     "other24_hits": 357,
+     "other24_n": 120000,
+     "solver_predicted": 0.0030646063132119374,
+     "z": -0.5616532117950094,
+     "total": 0.25223125
+    }
+   },
+   "sales": {
+    "enumerated_blind_probability": 0.009060712213451746,
+    "max_weekly_probability": 0.01010101010101012,
+    "oracle": {
+     "own8": 1.0,
+     "other24": 0.008991666666666667,
+     "other24_hits": 1079,
+     "other24_n": 120000,
+     "solver_predicted": 0.009060712213451748,
+     "z": -0.2524259456998434,
+     "total": 0.25674375
+    },
+    "memory": {
+     "own8": 1.0,
+     "other24": 0.007925,
+     "other24_hits": 951,
+     "other24_n": 120000,
+     "solver_predicted": 0.008112592254135688,
+     "z": -0.7244477033162332,
+     "total": 0.25594375
+    }
+   },
+   "returns": {
+    "enumerated_blind_probability": 0.009605606106983527,
+    "max_weekly_probability": 0.01010101010101012,
+    "oracle": {
+     "own8": 1.0,
+     "other24": 0.009558333333333334,
+     "other24_hits": 1147,
+     "other24_n": 120000,
+     "solver_predicted": 0.009605606106983616,
+     "z": -0.16789620672443947,
+     "total": 0.25716875
+    },
+    "memory": {
+     "own8": 1.0,
+     "other24": 0.009058333333333333,
+     "other24_hits": 1087,
+     "other24_n": 120000,
+     "solver_predicted": 0.009049593972370016,
+     "z": 0.03196996570558572,
+     "total": 0.25679375
+    }
+   }
+  }
+ }
+}

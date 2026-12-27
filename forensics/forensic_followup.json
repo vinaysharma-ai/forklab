@@ -1,0 +1,19 @@
+{
+ "r2_after_conditioning_on_rules": {
+  "opening": 4.319478053016468e-08,
+  "deliveries": -0.00013894464540009643,
+  "sales": -7.215848925912205e-05,
+  "returns": -0.0001330762734319535
+ },
+ "r2_after_conditioning_with_injected_leak": {
+  "opening": 0.6056954899185045,
+  "deliveries": 0.9100062434425054,
+  "sales": 0.9940761337564121,
+  "returns": 0.9956221379544056
+ },
+ "row_order_changed_seeds": {
+  "deliveries": 62,
+  "returns": 45
+ },
+ "row_order_seeds_tested": 300
+}
