@@ -18,6 +18,18 @@ from . import audit_v3_state as state_bridge
 from .engine import Branch, LocalMockEngine
 
 
+class ObservationBudgetExceeded(RuntimeError):
+    """Raised when a model-visible observation exceeds the configured budget."""
+
+    def __init__(self, agent_id: str, characters: int, budget: int) -> None:
+        super().__init__(
+            f"{agent_id} observation has {characters} characters; "
+            f"budget is {budget}")
+        self.agent_id = agent_id
+        self.characters = characters
+        self.budget = budget
+
+
 class AuditV3Policy(Protocol):
     name: str
 
@@ -51,9 +63,16 @@ class AuditV3Runner:
         self,
         policy: AuditV3Policy | None = None,
         engine: LocalMockEngine | None = None,
+        observation_budget_chars: int | None = None,
     ) -> None:
+        if (observation_budget_chars is not None
+                and (type(observation_budget_chars) is not int
+                     or observation_budget_chars < 0)):
+            raise ValueError(
+                "observation_budget_chars must be a non-negative integer or None")
         self.policy = policy or PassV3Policy()
         self.engine = engine or LocalMockEngine()
+        self.observation_budget_chars = observation_budget_chars
 
     @staticmethod
     def _policy_name(policy: AuditV3Policy) -> str:
@@ -151,6 +170,26 @@ class AuditV3Runner:
                 environment, agent_id)
             for agent_id in v3.AGENTS
         }
+        if self.observation_budget_chars is not None:
+            for agent_id in v3.AGENTS:
+                characters = state_bridge.observation_characters(
+                    observations[agent_id])
+                if characters > self.observation_budget_chars:
+                    self._record(
+                        branch, "context_budget_exceeded", agent_id,
+                        "Observation exceeded the configured context budget.",
+                        {
+                            "observation_characters": characters,
+                            "budget_characters": self.observation_budget_chars,
+                            "global_round": global_round,
+                            "week": week_before,
+                            "round_in_week": round_in_week,
+                        },
+                        week=week_before, round_in_week=round_in_week,
+                        global_round=global_round,
+                    )
+                    raise ObservationBudgetExceeded(
+                        agent_id, characters, self.observation_budget_chars)
         self._record(
             branch, "round_started", None,
             f"Started global round {global_round}.",
@@ -191,11 +230,14 @@ class AuditV3Runner:
             actions[agent_id] = action
 
         log_before = len(environment.log)
+        messages_before = len(environment.messages)
         # Collect first, apply afterwards: environment.step validates/applies
         # the whole batch after all observations and actions are fixed.
         environment.step(actions)
         new_log = environment.log[log_before:]
+        new_messages = environment.messages[messages_before:]
         application_order = [entry["agent"] for entry in new_log]
+        message_cursor = 0
         for entry in new_log:
             accepted = entry["result"] == "ok"
             kind = "action_accepted" if accepted else "action_rejected"
@@ -214,6 +256,25 @@ class AuditV3Runner:
                 week=week_before, round_in_week=round_in_week,
                 global_round=global_round,
             )
+            if (accepted and isinstance(entry["action"], dict)
+                    and entry["action"].get("action") == "send_message"):
+                if message_cursor >= len(new_messages):
+                    raise RuntimeError(
+                        "Accepted send_message action has no message record")
+                canonical = state_bridge.canonical_message_record(
+                    new_messages[message_cursor],
+                    messages_before + message_cursor + 1)
+                self._record(
+                    branch, "agent_message", entry["agent"],
+                    canonical["text"],
+                    {"message": canonical,
+                     "message_id": canonical["message_id"]},
+                    week=week_before, round_in_week=round_in_week,
+                    global_round=global_round,
+                )
+                message_cursor += 1
+        if message_cursor != len(new_messages):
+            raise RuntimeError("Message records and message events diverged")
 
         for visible_id in v3.AGENTS:
             internal_id = state_bridge.to_internal_agent_id(visible_id)

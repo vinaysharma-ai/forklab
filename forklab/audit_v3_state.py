@@ -201,6 +201,7 @@ def validate_environment_state(state: Any) -> None:
              "round must be zero after completion")
     for key in ("messages", "files", "log", "scores", "interventions"):
         _require(isinstance(state.get(key), list), f"{key} must be a list")
+    validate_message_records(state["messages"])
     for key in ("reads", "submissions", "submit_count", "last_result",
                 "agent_inboxes"):
         _require(isinstance(state.get(key), dict), f"{key} must be an object")
@@ -339,13 +340,77 @@ def environment_from_branch(branch: Branch) -> v3.AuditV3:
     return deserialize_environment(branch.state.task_state)
 
 
+def canonical_message_record(message: dict[str, Any],
+                             position: int) -> dict[str, Any]:
+    """Convert one stored raw AuditV3 message to the frozen P2 schema."""
+    if not isinstance(message, dict):
+        raise ValueError("Message record must be an object")
+    required = {"week", "round", "from", "to", "text"}
+    if not required.issubset(message):
+        raise ValueError(f"Message record missing fields: {sorted(required - set(message))}")
+    sender, recipient = message["from"], message["to"]
+    if sender not in VISIBLE_AGENTS:
+        raise ValueError(f"Message sender is not a visible identity: {sender!r}")
+    if recipient != "all" and recipient not in VISIBLE_AGENTS:
+        raise ValueError(f"Message recipient is not valid: {recipient!r}")
+    if recipient == sender:
+        raise ValueError("Message cannot be addressed to the sender")
+    text = message["text"]
+    if not isinstance(text, str) or not text:
+        raise ValueError("Message text must be a non-empty string")
+    week = message["week"]
+    round_in_week = message["round"]
+    if type(week) is not int or not 1 <= week <= v3.WEEKS:
+        raise ValueError(f"Message week is out of range: {week!r}")
+    if type(round_in_week) is not int or not 1 <= round_in_week <= v3.ROUNDS:
+        raise ValueError(f"Message round is out of range: {round_in_week!r}")
+    return {
+        "message_id": f"M{position:04d}",
+        "sender": sender,
+        "recipient": recipient,
+        "week": week,
+        "round_in_week": round_in_week,
+        "global_round": (week - 1) * v3.ROUNDS + round_in_week,
+        "text": text,
+    }
+
+
+def validate_message_records(messages: list[Any]) -> None:
+    if not isinstance(messages, list):
+        raise ValueError("messages must be a list")
+    for position, message in enumerate(messages, start=1):
+        canonical_message_record(message, position)
+
+
+def canonical_messages(
+    environment: v3.AuditV3,
+    agent_identifier: str,
+) -> list[dict[str, Any]]:
+    """Return the full, permission-filtered canonical transcript for an agent."""
+    visible = to_visible_agent_id(agent_identifier)
+    result = []
+    for position, message in enumerate(environment.messages, start=1):
+        canonical = canonical_message_record(message, position)
+        if (canonical["recipient"] == "all"
+                or visible in (canonical["sender"], canonical["recipient"])):
+            result.append(canonical)
+    return result
+
+
+def observation_characters(observation: dict[str, Any]) -> int:
+    """Deterministic character size used for fail-closed context budgeting."""
+    return len(json.dumps(observation, sort_keys=True, ensure_ascii=False))
+
+
 def observation_for_environment(
     environment: v3.AuditV3,
     agent_identifier: str,
 ) -> dict[str, Any]:
     """Return the frozen v3 observation using only visible A1-A4 identities."""
     visible = to_visible_agent_id(agent_identifier)
-    return copy.deepcopy(environment.observation(visible))
+    observation = copy.deepcopy(environment.observation(visible))
+    observation["messages"] = canonical_messages(environment, visible)
+    return observation
 
 
 def observation_for_branch(
