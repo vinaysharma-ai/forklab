@@ -183,7 +183,7 @@ class EnvironmentStateBridgeTests(unittest.TestCase):
         opaque = state_bridge.opaque_manifest(env)
         self.assertEqual(protected["seed"], 98765)
         self.assertNotIn("seed", opaque)
-        self.assertIn("seed_sha256", opaque)
+        self.assertNotIn("seed_sha256", opaque)
         self.assertEqual(state_bridge.manifest_sha256(opaque),
                          state_bridge.manifest_sha256(state_bridge.opaque_manifest(env)))
         self.assertEqual(state_bridge.manifest_sha256(opaque),
@@ -198,6 +198,9 @@ class EnvironmentStateBridgeTests(unittest.TestCase):
         self.assertEqual(branch.state.metadata["opaque_manifest"], opaque)
         self.assertEqual(branch.state.metadata["opaque_manifest_sha256"],
                          state_bridge.manifest_sha256(opaque))
+        self.assertNotEqual(state_bridge.default_run_id(98765),
+                            state_bridge.default_run_id(98765))
+        self.assertEqual(state_bridge.default_run_id(98765)[:6], "v3run-")
 
 
 class SnapshotForkCompatibilityTests(unittest.TestCase):

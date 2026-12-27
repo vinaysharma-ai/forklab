@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import uuid
 from typing import Any
 
 from . import audit_v3 as v3
@@ -111,9 +112,14 @@ def v3_agents() -> dict[str, AgentState]:
 
 
 def default_run_id(seed: int) -> str:
-    """Opaque deterministic run identifier; raw seeds are not visible."""
-    digest = hashlib.sha256(f"forklab-v3-run|{seed}".encode("utf-8")).hexdigest()
-    return f"v3run-{digest[:24]}"
+    """Random opaque run identifier; no seed-derived value is exported.
+
+    ``seed`` is retained in the signature for caller compatibility but is not
+    encoded or hashed into the identifier. The seed itself remains only in
+    protected researcher state and is mapped to the opaque run identifier
+    server-side.
+    """
+    return f"v3run-{uuid.uuid4().hex[:24]}"
 
 
 def global_round(environment: v3.AuditV3) -> int:
@@ -267,11 +273,9 @@ def protected_manifest(environment_or_state: Any) -> dict[str, Any]:
 
 
 def opaque_manifest(environment_or_state: Any) -> dict[str, Any]:
-    """Deterministic manifest with no raw seed; safe for exported metadata."""
+    """Exported metadata with no raw seed or brute-forceable seed digest."""
     fields = _manifest_fields(environment_or_state)
-    seed = fields.pop("seed")
-    fields["seed_sha256"] = hashlib.sha256(
-        f"{MANIFEST_VERSION}|{seed}".encode("utf-8")).hexdigest()
+    fields.pop("seed")
     return fields
 
 
