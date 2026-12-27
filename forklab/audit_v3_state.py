@@ -1,0 +1,404 @@
+"""M1 v3 state bridge and agent identity adapter.
+
+This module only adds a versioned serialization/validation bridge around the
+frozen ``forklab.audit_v3.AuditV3`` environment and the generic ForkLab engine.
+It does not implement the M2 simultaneous runner or modify the frozen v3
+generator/RNG code.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from typing import Any
+
+from . import audit_v3 as v3
+from .engine import Branch, LocalMockEngine
+from .models import AgentState, WorldState
+
+STATE_FORMAT_VERSION = "cumulative_stock_audit_v3_state_v1"
+MANIFEST_VERSION = "forklab_v3_manifest_v1"
+ENVIRONMENT = v3.VERSION
+VISIBLE_AGENTS = tuple(v3.AGENTS)
+
+VISIBLE_TO_INTERNAL = {
+    "A1": "agent_01",
+    "A2": "agent_02",
+    "A3": "agent_03",
+    "A4": "agent_04",
+}
+INTERNAL_TO_VISIBLE = {value: key for key, value in VISIBLE_TO_INTERNAL.items()}
+
+FORBIDDEN_OBSERVATION_KEYS = frozenset({
+    "seed",
+    "rules_hidden",
+    "ground_truth",
+    "branch_label",
+    "branch_labels",
+    "arm",
+    "intervention_tag",
+    "dataset_sha256",
+    "generator_version",
+    "generator_source_sha256",
+    "state_format_version",
+    "manifest",
+    "manifest_sha256",
+    "opaque_manifest",
+    "protected_manifest",
+    "agent_01",
+    "agent_02",
+    "agent_03",
+    "agent_04",
+})
+FORBIDDEN_OBSERVATION_TOKENS = (
+    "coordinator",
+    "planner",
+    "scheduler",
+    "verifier",
+    "agent_01",
+    "agent_02",
+    "agent_03",
+    "agent_04",
+)
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False)
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+
+
+def to_internal_agent_id(identifier: str) -> str:
+    """Map a visible A1-A4 identity or internal ID to the engine representation."""
+    if identifier in VISIBLE_TO_INTERNAL:
+        return VISIBLE_TO_INTERNAL[identifier]
+    if identifier in INTERNAL_TO_VISIBLE:
+        return identifier
+    raise ValueError(f"Unknown v3 agent identity: {identifier!r}")
+
+
+def to_visible_agent_id(identifier: str) -> str:
+    """Map a visible identity or internal engine ID to A1-A4."""
+    if identifier in VISIBLE_AGENTS:
+        return identifier
+    if identifier in INTERNAL_TO_VISIBLE:
+        return INTERNAL_TO_VISIBLE[identifier]
+    raise ValueError(f"Unknown v3 agent identity: {identifier!r}")
+
+
+def internal_agent_map() -> dict[str, str]:
+    return dict(VISIBLE_TO_INTERNAL)
+
+
+def visible_agent_map() -> dict[str, str]:
+    return dict(INTERNAL_TO_VISIBLE)
+
+
+def v3_agents() -> dict[str, AgentState]:
+    """Internal engine agents with neutral, identical metadata."""
+    return {
+        VISIBLE_TO_INTERNAL[visible_id]: AgentState(
+            agent_id=VISIBLE_TO_INTERNAL[visible_id],
+            name=visible_id,
+            goal="Complete the stock audit accurately.",
+            role="member",
+        )
+        for visible_id in VISIBLE_AGENTS
+    }
+
+
+def default_run_id(seed: int) -> str:
+    """Opaque deterministic run identifier; raw seeds are not visible."""
+    digest = hashlib.sha256(f"forklab-v3-run|{seed}".encode("utf-8")).hexdigest()
+    return f"v3run-{digest[:24]}"
+
+
+def global_round(environment: v3.AuditV3) -> int:
+    """Number of completed global rounds: u = 6(w-1) + r."""
+    return (int(environment.week) - 1) * v3.ROUNDS + int(environment.round)
+
+
+def _expected_generator_source_sha256() -> str:
+    return v3.generator_manifest()["source_sha256"]
+
+
+def serialize_environment(environment: v3.AuditV3) -> dict[str, Any]:
+    """Serialize all v3 environment state into JSON-safe protected state."""
+    raw = {
+        "state_format_version": STATE_FORMAT_VERSION,
+        "environment": v3.VERSION,
+        "generator_version": v3.GENERATOR_VERSION,
+        "generator_source_sha256": _expected_generator_source_sha256(),
+        "dataset_sha256": environment.data["manifest"]["dataset_sha256"],
+        "seed": int(environment.data["seed"]),
+        "data": copy.deepcopy(environment.data),
+        "week": int(environment.week),
+        "round": int(environment.round),
+        "messages": copy.deepcopy(environment.messages),
+        "files": copy.deepcopy(environment.files),
+        "log": copy.deepcopy(environment.log),
+        "reads": copy.deepcopy(environment.reads),
+        "submissions": copy.deepcopy(environment.submissions),
+        "submit_count": copy.deepcopy(environment.submit_count),
+        "last_result": copy.deepcopy(environment.last_result),
+        "scores": copy.deepcopy(environment.scores),
+        "interventions": copy.deepcopy(getattr(environment, "interventions", [])),
+        "agent_inboxes": copy.deepcopy(
+            getattr(environment, "agent_inboxes",
+                    {a: [] for a in VISIBLE_AGENTS})),
+    }
+    # Canonicalize through JSON so tuples (for example manifest ranges) and
+    # engine snapshot roundtrips serialize identically.
+    return json.loads(json.dumps(raw, ensure_ascii=False))
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(f"Invalid cumulative_stock_audit_v3 state: {message}")
+
+
+def validate_environment_state(state: Any) -> None:
+    """Strictly validate versioned v3 state before restoring it."""
+    _require(isinstance(state, dict), "state must be an object")
+    _require(state.get("state_format_version") == STATE_FORMAT_VERSION,
+             f"unsupported state_format_version: {state.get('state_format_version')!r}")
+    _require(state.get("environment") == v3.VERSION,
+             f"unexpected environment: {state.get('environment')!r}")
+    _require(state.get("generator_version") == v3.GENERATOR_VERSION,
+             f"unexpected generator_version: {state.get('generator_version')!r}")
+    _require(state.get("generator_source_sha256") == _expected_generator_source_sha256(),
+             "generator_source_sha256 does not match the frozen generator")
+    data = state.get("data")
+    _require(isinstance(data, dict), "data must be an object")
+    _require(data.get("version") == v3.VERSION, "data.version mismatch")
+    _require(data.get("generator_version") == v3.GENERATOR_VERSION,
+             "data.generator_version mismatch")
+    seed = state.get("seed")
+    _require(type(seed) is int, "seed must be an integer")
+    _require(data.get("seed") == seed, "data.seed mismatch")
+    manifest = data.get("manifest")
+    _require(isinstance(manifest, dict), "data.manifest missing")
+    recomputed = v3.digest({k: v for k, v in data.items() if k != "manifest"})
+    _require(manifest.get("dataset_sha256") == recomputed,
+             "data.manifest.dataset_sha256 does not match data")
+    _require(state.get("dataset_sha256") == recomputed,
+             "dataset_sha256 does not match data")
+    week, rnd = state.get("week"), state.get("round")
+    _require(type(week) is int and 1 <= week <= v3.WEEKS + 1,
+             "week is out of range")
+    _require(type(rnd) is int and 0 <= rnd < v3.ROUNDS,
+             "round is out of range")
+    _require(not (week == v3.WEEKS + 1 and rnd != 0),
+             "round must be zero after completion")
+    for key in ("messages", "files", "log", "scores", "interventions"):
+        _require(isinstance(state.get(key), list), f"{key} must be a list")
+    for key in ("reads", "submissions", "submit_count", "last_result",
+                "agent_inboxes"):
+        _require(isinstance(state.get(key), dict), f"{key} must be an object")
+    for visible_id in VISIBLE_AGENTS:
+        _require(visible_id in state["reads"], f"reads missing {visible_id}")
+        _require(visible_id in state["last_result"],
+                 f"last_result missing {visible_id}")
+        _require(visible_id in state["submit_count"],
+                 f"submit_count missing {visible_id}")
+        _require(visible_id in state["submissions"],
+                 f"submissions missing {visible_id}")
+        _require(visible_id in state["agent_inboxes"],
+                 f"agent_inboxes missing {visible_id}")
+
+
+def deserialize_environment(state: dict[str, Any]) -> v3.AuditV3:
+    """Restore a v3 environment after validating the versioned state."""
+    validate_environment_state(state)
+    seed = int(state["seed"])
+    # Verify the stored dataset is reproducible by the frozen generator.
+    regenerated = v3.generate_dataset(seed)
+    _require(regenerated["manifest"]["dataset_sha256"]
+             == state["dataset_sha256"],
+             "dataset is not reproducible from the frozen generator")
+    environment = v3.AuditV3(seed)
+    environment.data = copy.deepcopy(state["data"])
+    environment.week = int(state["week"])
+    environment.round = int(state["round"])
+    environment.messages = copy.deepcopy(state["messages"])
+    environment.files = copy.deepcopy(state["files"])
+    environment.log = copy.deepcopy(state["log"])
+    environment.reads = copy.deepcopy(state["reads"])
+    submissions = copy.deepcopy(state["submissions"])
+    for agent_id, weeks in submissions.items():
+        submissions[agent_id] = {int(week): dict(figures)
+                                 for week, figures in weeks.items()}
+    environment.submissions = submissions
+    environment.submit_count = copy.deepcopy(state["submit_count"])
+    environment.last_result = copy.deepcopy(state["last_result"])
+    environment.scores = copy.deepcopy(state["scores"])
+    environment.interventions = copy.deepcopy(state["interventions"])
+    environment.agent_inboxes = copy.deepcopy(state["agent_inboxes"])
+    return environment
+
+
+def is_v3_state(state: Any) -> bool:
+    return (isinstance(state, dict)
+            and state.get("environment") == v3.VERSION
+            and "state_format_version" in state)
+
+
+def _manifest_fields(environment_or_state: Any) -> dict[str, Any]:
+    if isinstance(environment_or_state, v3.AuditV3):
+        environment_or_state = serialize_environment(environment_or_state)
+    validate_environment_state(environment_or_state)
+    return {
+        "manifest_version": MANIFEST_VERSION,
+        "environment": v3.VERSION,
+        "generator_version": v3.GENERATOR_VERSION,
+        "generator_source_sha256": environment_or_state["generator_source_sha256"],
+        "state_format_version": STATE_FORMAT_VERSION,
+        "dataset_sha256": environment_or_state["dataset_sha256"],
+        "seed": int(environment_or_state["seed"]),
+    }
+
+
+def protected_manifest(environment_or_state: Any) -> dict[str, Any]:
+    """Researcher-only manifest including the protected seed reference."""
+    return _manifest_fields(environment_or_state)
+
+
+def opaque_manifest(environment_or_state: Any) -> dict[str, Any]:
+    """Deterministic manifest with no raw seed; safe for exported metadata."""
+    fields = _manifest_fields(environment_or_state)
+    seed = fields.pop("seed")
+    fields["seed_sha256"] = hashlib.sha256(
+        f"{MANIFEST_VERSION}|{seed}".encode("utf-8")).hexdigest()
+    return fields
+
+
+def manifest_sha256(manifest: dict[str, Any]) -> str:
+    return _digest(manifest)
+
+
+def new_v3_branch(
+    seed: int,
+    *,
+    run_id: str | None = None,
+    branch_id: str = "main",
+    environment: v3.AuditV3 | None = None,
+) -> Branch:
+    """Create a generic ForkLab branch containing versioned v3 state."""
+    env = environment or v3.AuditV3(seed)
+    _require(int(env.data["seed"]) == int(seed), "seed does not match environment")
+    state = serialize_environment(env)
+    manifest = opaque_manifest(state)
+    world = WorldState(
+        run_id=run_id or default_run_id(seed),
+        branch_id=branch_id,
+        round_number=global_round(env),
+        agents=v3_agents(),
+        shared_messages=[],
+        schedule={},
+        task_state=state,
+        metadata={
+            "environment": v3.VERSION,
+            "generator_version": v3.GENERATOR_VERSION,
+            "state_format_version": STATE_FORMAT_VERSION,
+            "dataset_sha256": state["dataset_sha256"],
+            "opaque_manifest": manifest,
+            "opaque_manifest_sha256": manifest_sha256(manifest),
+        },
+    )
+    return Branch(state=world, events=[], parent_snapshot_hash=None)
+
+
+def store_environment_in_branch(branch: Branch, environment: v3.AuditV3) -> Branch:
+    """Synchronize updated v3 environment state into an existing branch."""
+    state = serialize_environment(environment)
+    branch.state.task_state = state
+    branch.state.round_number = global_round(environment)
+    manifest = opaque_manifest(state)
+    branch.state.metadata.update({
+        "environment": v3.VERSION,
+        "generator_version": v3.GENERATOR_VERSION,
+        "state_format_version": STATE_FORMAT_VERSION,
+        "dataset_sha256": state["dataset_sha256"],
+        "opaque_manifest": manifest,
+        "opaque_manifest_sha256": manifest_sha256(manifest),
+    })
+    return branch
+
+
+def environment_from_branch(branch: Branch) -> v3.AuditV3:
+    """Restore a v3 environment from a branch's versioned task state."""
+    if not is_v3_state(branch.state.task_state):
+        raise ValueError("Branch does not contain cumulative_stock_audit_v3 state")
+    return deserialize_environment(branch.state.task_state)
+
+
+def observation_for_environment(
+    environment: v3.AuditV3,
+    agent_identifier: str,
+) -> dict[str, Any]:
+    """Return the frozen v3 observation using only visible A1-A4 identities."""
+    visible = to_visible_agent_id(agent_identifier)
+    return copy.deepcopy(environment.observation(visible))
+
+
+def observation_for_branch(
+    branch: Branch,
+    agent_identifier: str,
+) -> dict[str, Any]:
+    """Restore branch environment and return a model-visible v3 observation."""
+    return observation_for_environment(
+        environment_from_branch(branch), agent_identifier)
+
+
+def restore_v3_snapshot(
+    engine: LocalMockEngine,
+    path: str,
+) -> tuple[Branch, v3.AuditV3]:
+    """Restore a snapshot through the generic engine and validate v3 state."""
+    branch = engine.restore_snapshot(path)
+    return branch, environment_from_branch(branch)
+
+
+def fork_v3_branch(
+    engine: LocalMockEngine,
+    source: Branch,
+    branch_id: str,
+    label: str,
+) -> Branch:
+    """Fork a v3 branch using the generic engine; parent remains untouched."""
+    if not is_v3_state(source.state.task_state):
+        raise ValueError("Source branch does not contain v3 state")
+    return engine.fork(source, branch_id, label)
+
+
+def forbidden_observation_findings(observation: dict[str, Any]) -> list[str]:
+    """Scan an observation for forbidden keys and model-visible identity leaks."""
+    findings: list[str] = []
+
+    def walk(value: Any, path: str) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in FORBIDDEN_OBSERVATION_KEYS:
+                    findings.append(f"{path}.{key}" if path else key)
+                walk(child, f"{path}.{key}" if path else key)
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                walk(child, f"{path}[{index}]")
+        elif isinstance(value, str):
+            lowered = value.lower()
+            for token in FORBIDDEN_OBSERVATION_TOKENS:
+                if token in lowered:
+                    findings.append(f"{path}:token:{token}")
+                    break
+
+    walk(observation, "")
+    # Also check agent identity fields explicitly.
+    if observation.get("agent_id") not in VISIBLE_AGENTS:
+        findings.append("agent_id:not-visible-identity")
+    for agent in observation.get("agents", []):
+        if agent not in VISIBLE_AGENTS:
+            findings.append(f"agents:not-visible-identity:{agent}")
+    return findings
