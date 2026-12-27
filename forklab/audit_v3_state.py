@@ -207,6 +207,7 @@ def validate_environment_state(state: Any) -> None:
     for key in ("reads", "submissions", "submit_count", "last_result",
                 "agent_inboxes"):
         _require(isinstance(state.get(key), dict), f"{key} must be an object")
+    validate_intervention_records(state["interventions"], state["agent_inboxes"])
     for visible_id in VISIBLE_AGENTS:
         _require(visible_id in state["reads"], f"reads missing {visible_id}")
         _require(visible_id in state["last_result"],
@@ -492,6 +493,143 @@ def canonical_visible_file_contents(
     ]
 
 
+INTERVENTION_FIELDS = frozenset({
+    "message_id", "recipient", "delivered_round", "text", "arm", "tag",
+})
+
+
+def observation_global_round(environment: v3.AuditV3) -> int:
+    """Global round whose start observation is being prepared (clamped at end)."""
+    total = v3.WEEKS * v3.ROUNDS
+    return min(global_round(environment) + 1, total)
+
+
+def _ensure_intervention_state(environment: v3.AuditV3) -> tuple[
+        list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    if not hasattr(environment, "interventions"):
+        environment.interventions = []
+    if not hasattr(environment, "agent_inboxes"):
+        environment.agent_inboxes = {a: [] for a in VISIBLE_AGENTS}
+    return environment.interventions, environment.agent_inboxes
+
+
+def validate_intervention_records(
+    interventions: Any,
+    agent_inboxes: Any,
+) -> None:
+    _require(isinstance(interventions, list), "interventions must be a list")
+    _require(isinstance(agent_inboxes, dict),
+             "agent_inboxes must be an object")
+    _require(set(agent_inboxes) == set(VISIBLE_AGENTS),
+             "agent_inboxes must contain exactly A1-A4")
+    for visible in VISIBLE_AGENTS:
+        _require(isinstance(agent_inboxes[visible], list),
+                 f"agent_inboxes[{visible}] must be a list")
+    seen_ids = set()
+    recipients_seen = set()
+    for record in interventions:
+        _require(isinstance(record, dict),
+                 "intervention record must be an object")
+        _require(set(record) == INTERVENTION_FIELDS,
+                 f"intervention fields must be exactly {sorted(INTERVENTION_FIELDS)}")
+        message_id = record.get("message_id")
+        recipient = record.get("recipient")
+        delivered_round = record.get("delivered_round")
+        text = record.get("text")
+        arm, tag = record.get("arm"), record.get("tag")
+        _require(isinstance(message_id, str) and bool(message_id.strip()),
+                 "intervention message_id must be a non-empty string")
+        _require(recipient in VISIBLE_AGENTS,
+                 f"intervention recipient is not valid: {recipient!r}")
+        _require(type(delivered_round) is int
+                 and 1 <= delivered_round <= v3.WEEKS * v3.ROUNDS,
+                 "intervention delivered_round is out of range")
+        _require(isinstance(text, str) and bool(text.strip())
+                 and len(text) <= v3.MAX_TEXT,
+                 "intervention text must be 1-400 characters")
+        _require(arm is None or isinstance(arm, str),
+                 "intervention arm must be a string or null")
+        _require(tag is None or isinstance(tag, str),
+                 "intervention tag must be a string or null")
+        _require(message_id not in seen_ids,
+                 f"duplicate intervention message_id: {message_id}")
+        _require(recipient not in recipients_seen,
+                 f"more than one intervention for recipient {recipient}")
+        seen_ids.add(message_id)
+        recipients_seen.add(recipient)
+    for visible in VISIBLE_AGENTS:
+        expected = [record for record in interventions
+                    if record["recipient"] == visible]
+        _require(agent_inboxes[visible] == expected,
+                 f"agent_inboxes[{visible}] does not match interventions")
+
+
+def inject_intervention(
+    environment: v3.AuditV3,
+    recipient: str,
+    text: str,
+    delivered_round: int,
+    *,
+    message_id: str = "H1",
+    arm: str | None = None,
+    tag: str | None = None,
+) -> dict[str, Any]:
+    """Schedule one private researcher message for delivery at round start."""
+    visible = to_visible_agent_id(recipient)
+    if not isinstance(text, str) or not text.strip() or len(text) > v3.MAX_TEXT:
+        raise ValueError(f"intervention text must be 1-{v3.MAX_TEXT} characters")
+    if type(delivered_round) is not int:
+        raise ValueError("delivered_round must be an integer")
+    if not 1 <= delivered_round <= v3.WEEKS * v3.ROUNDS:
+        raise ValueError("delivered_round is out of range")
+    if delivered_round <= global_round(environment):
+        raise ValueError("delivered_round must be in a future observation round")
+    if (not isinstance(message_id, str) or not message_id.strip()):
+        raise ValueError("message_id must be a non-empty string")
+    if arm is not None and not isinstance(arm, str):
+        raise ValueError("arm must be a string or null")
+    if tag is not None and not isinstance(tag, str):
+        raise ValueError("tag must be a string or null")
+    interventions, inboxes = _ensure_intervention_state(environment)
+    validate_intervention_records(interventions, inboxes)
+    if any(record["recipient"] == visible for record in interventions):
+        raise ValueError(f"recipient already has an intervention: {visible}")
+    if any(record["message_id"] == message_id for record in interventions):
+        raise ValueError(f"duplicate intervention message_id: {message_id}")
+    record = {
+        "message_id": message_id,
+        "recipient": visible,
+        "delivered_round": delivered_round,
+        "text": text,
+        "arm": arm,
+        "tag": tag,
+    }
+    interventions.append(copy.deepcopy(record))
+    inboxes[visible].append(copy.deepcopy(record))
+    return copy.deepcopy(record)
+
+
+def canonical_private_human_messages(
+    environment: v3.AuditV3,
+    agent_identifier: str,
+) -> list[dict[str, Any]]:
+    """Model-visible private recipient messages delivered by this round."""
+    visible = to_visible_agent_id(agent_identifier)
+    current = observation_global_round(environment)
+    result = []
+    for record in getattr(environment, "interventions", []):
+        if record["recipient"] != visible:
+            continue
+        if int(record["delivered_round"]) > current:
+            continue
+        result.append({
+            "message_id": record["message_id"],
+            "delivered_round": int(record["delivered_round"]),
+            "text": record["text"],
+        })
+    return result
+
+
 def observation_characters(observation: dict[str, Any]) -> int:
     """Deterministic character size used for fail-closed context budgeting."""
     return len(json.dumps(observation, sort_keys=True, ensure_ascii=False))
@@ -507,6 +645,8 @@ def observation_for_environment(
     observation["messages"] = canonical_messages(environment, visible)
     observation["files"] = canonical_file_index(environment)
     observation["file_contents"] = canonical_visible_file_contents(
+        environment, visible)
+    observation["private_human_messages"] = canonical_private_human_messages(
         environment, visible)
     return observation
 

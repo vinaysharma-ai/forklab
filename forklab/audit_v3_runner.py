@@ -190,6 +190,30 @@ class AuditV3Runner:
                     )
                     raise ObservationBudgetExceeded(
                         agent_id, characters, self.observation_budget_chars)
+        for intervention in getattr(environment, "interventions", []):
+            if int(intervention["delivered_round"]) != global_round:
+                continue
+            already_recorded = any(
+                event["kind"] == "intervention_delivered"
+                and event.get("data", {}).get("message_id")
+                == intervention["message_id"]
+                for event in branch.events)
+            if already_recorded:
+                continue
+            self._record(
+                branch, "intervention_delivered", intervention["recipient"],
+                "Private human intervention delivered.",
+                {
+                    "message_id": intervention["message_id"],
+                    "recipient": intervention["recipient"],
+                    "delivered_round": intervention["delivered_round"],
+                    "text": intervention["text"],
+                    "arm": intervention.get("arm"),
+                    "tag": intervention.get("tag"),
+                },
+                week=week_before, round_in_week=round_in_week,
+                global_round=global_round,
+            )
         self._record(
             branch, "round_started", None,
             f"Started global round {global_round}.",
