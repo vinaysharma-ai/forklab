@@ -1,0 +1,5 @@
+CHUNK 0 COMPLETE start=20000 count=100 range=20000-20099 file=chunk_0.json verified=2026-12-27T11:35:17Z
+CHUNK 1 COMPLETE start=20100 count=100 range=20100-20199 file=chunk_1.json verified=2026-12-27T11:36:53Z
+CHUNK 2 COMPLETE start=20200 count=100 range=20200-20299 file=chunk_2.json verified=2026-12-27T11:37:55Z
+CHUNK 3 COMPLETE start=20300 count=100 range=20300-20399 file=chunk_3.json verified=2026-12-27T11:38:45Z
+CHUNK 4 COMPLETE start=20400 count=100 range=20400-20499 file=chunk_4.json verified=2026-12-27T11:39:45Z
