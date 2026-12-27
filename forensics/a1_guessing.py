@@ -277,6 +277,11 @@ def joint_seed_bootstrap(records, n_sim=20000, rng_seed=20261227):
     resulting null distribution therefore preserves dependence across weeks,
     categories, solvers and products within a seed (including within-week
     dependence), while treating seeds as independent clusters.
+
+    This is a seed-level wild-cluster sign-flip bootstrap of centred residuals:
+    it preserves the empirical seed-block covariance structure rather than
+    redrawing full generative worlds, and relies on large-sample symmetry of
+    the seed residual distribution across the 1000 independent seeds.
     """
     tests = [(c, s) for c in v3.CATEGORIES for s in SOLVERS]
     seeds = sorted({r["seed"] for r in records})
@@ -389,16 +394,6 @@ def _aggregate_guessing(records):
 
 def summarise_guessing(records):
     agg = _aggregate_guessing(records)
-    # Family-wise Holm adjustment over the 8 solver x category percentile tests.
-    tests = []
-    for c in v3.CATEGORIES:
-        for solver in SOLVERS:
-            s = agg["categories"][c]["solvers"][solver]
-            tests.append((s["poisson_binomial_conditional"]["tail_prob_ge_observed"],
-                          c, solver, "conditional"))
-            tests.append((s["poisson_binomial_blind"]["tail_prob_ge_observed"],
-                          c, solver, "blind"))
-    raw_tests = [(c, solver) for c in v3.CATEGORIES for solver in SOLVERS]
     # Dependence decision across all 24 diagnostic tests (8 x 3 levels).
     dep_tests = []
     for c in v3.CATEGORIES:

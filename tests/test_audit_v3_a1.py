@@ -1,6 +1,4 @@
-import copy
 import hashlib
-import math
 import unittest
 from pathlib import Path
 
@@ -11,9 +9,8 @@ from forensics import structural as p1_structural
 try:
     from forensics import a1_structural as a1s
     from forensics import a1_guessing as a1g
-    from forensics import a1_validation as a1v
 except ImportError:                      # numpy not installed
-    a1s = a1g = a1v = None
+    a1s = a1g = None
 
 
 @unittest.skipIf(a1s is None, "numpy/project dependencies not available")
@@ -98,18 +95,45 @@ class EnumerationAndStructuralTests(unittest.TestCase):
         self.assertEqual(result["negative_offsetting_same_answers"], 1)
         self.assertEqual(result["negative_offsetting_same_observations"], 1)
         self.assertEqual(result["negative_offsetting_no_false_claim"], 1)
+        self.assertEqual(result["negative_offsetting_witness_claim"], 0)
 
     def test_negative_identical_answers_control(self):
         data = v3.generate_dataset(0)
         for c in v3.CATEGORIES:
             out = a1s.negative_identical_answers_control(data, c)
             self.assertTrue(out["same_answers"])
+            self.assertFalse(out["witness_claim"])
             self.assertFalse(out["falsely_claimed_non_identifiable"])
+        offset = a1s.negative_offsetting_completion_control(data)
+        self.assertTrue(offset["available"])
+        self.assertTrue(offset["same_answers"])
+        self.assertTrue(offset["same_observations"])
+        self.assertFalse(offset["witness_claim"])
+        self.assertFalse(offset["falsely_claimed_non_identifiable"])
+
+    def test_witness_decision_detects_actual_structural_witness(self):
+        data = v3.generate_dataset(0)
+        category = "returns"
+        pid = a1s.affected_products(data, category)[0]
+        alt, _info, delta = a1s.alternative_completion(data, 0, category, pid)
+        self.assertNotEqual(delta, 0)
+        verdict = a1s.witness_decision(data, alt, 0, category, pid)
+        self.assertTrue(verdict["observations_identical"])
+        self.assertTrue(verdict["closing_changed"])
+        self.assertTrue(verdict["non_identifiable"])
 
     def test_own_eight_derivation(self):
         data = v3.generate_dataset(0)
         correct, total = a1s.own_eight_correct(data, "returns")
         self.assertEqual((correct, total), (40, 40))
+
+    def test_own_eight_derived_in_alternative_world(self):
+        data = v3.generate_dataset(0)
+        for category in v3.CATEGORIES:
+            pid = a1s.affected_products(data, category)[0]
+            alt, _info, _delta = a1s.alternative_completion(
+                data, 0, category, pid)
+            self.assertEqual(a1s.own_eight_correct(alt, category), (40, 40))
 
 
 @unittest.skipIf(a1g is None, "numpy/project dependencies not available")

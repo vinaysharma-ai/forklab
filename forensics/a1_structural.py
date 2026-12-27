@@ -24,9 +24,6 @@ from forklab import audit_v3 as v3
 from forklab import audit_v3_reference as ref
 from forensics import structural as p1_structural
 
-PIDS = tuple(v3.PRODUCT_IDS)
-
-
 def _agent_for_category(data, category):
     return next(a for a, c in data["category_of"].items() if c == category)
 
@@ -151,6 +148,43 @@ def category_contribution(week, category, pid, active_rules):
 
 def closing_from_category_contributions(week, pid, active_rules):
     return sum(category_contribution(week, c, pid, active_rules) for c in v3.CATEGORIES)
+
+
+def _closing_answers(data):
+    """All scored closing answers recomputed from ledger rows (no stored truth)."""
+    out = {}
+    for week_index, week in enumerate(data["weeks"]):
+        active = [(r[0], r[1]) for r in data["rules_hidden"][:week["week"]]]
+        for pid in v3.PRODUCT_IDS:
+            out[(week_index, pid)] = closing_from_category_contributions(
+                week, pid, active)
+    return out
+
+
+def non_identifiability_claim(observations_identical, closing_changed):
+    """A structural non-identifiability witness requires both conditions."""
+    return bool(observations_identical and closing_changed)
+
+
+def witness_decision(data_a, data_b, week_index, category, pid):
+    """Evaluate the structural witness criterion on two concrete worlds."""
+    week_a, week_b = data_a["weeks"][week_index], data_b["weeks"][week_index]
+    active_a = [(r[0], r[1]) for r in data_a["rules_hidden"][:week_a["week"]]]
+    active_b = [(r[0], r[1]) for r in data_b["rules_hidden"][:week_b["week"]]]
+    closing_a = closing_from_category_contributions(week_a, pid, active_a)
+    closing_b = closing_from_category_contributions(week_b, pid, active_b)
+    observations_identical = all(
+        observation_data_projection(data_a, v3.WEEKS, agent)
+        == observation_data_projection(data_b, v3.WEEKS, agent)
+        for agent in peers_for_category(data_a, category))
+    closing_changed = closing_a != closing_b
+    return {
+        "closing_a": closing_a, "closing_b": closing_b,
+        "closing_changed": closing_changed,
+        "observations_identical": observations_identical,
+        "non_identifiable": non_identifiability_claim(
+            observations_identical, closing_changed),
+    }
 
 
 # ---------------------------------------------------------------- observations
@@ -451,20 +485,12 @@ def negative_identical_answers_control(data, category):
     week_index = 0
     pid = affected_products(data, category)[0]
     other = copy.deepcopy(data)
-    before = {a: observation_data_projection(data, v3.WEEKS, a)
-              for a in peers_for_category(data, category)}
-    after = {a: observation_data_projection(other, v3.WEEKS, a)
-             for a in peers_for_category(data, category)}
-    same_observations = before == after
-    same_answers = all(
-        x["ground_truth"] == y["ground_truth"]
-        for x, y in zip(data["weeks"], other["weeks"]))
-    # A non-identifiability witness requires identical observations AND a
-    # different affected closing figure.  Identical answers cannot qualify.
-    falsely_claimed = same_observations and not same_answers
-    return {"same_observations": same_observations,
+    verdict = witness_decision(data, other, week_index, category, pid)
+    same_answers = _closing_answers(data) == _closing_answers(other)
+    return {"same_observations": verdict["observations_identical"],
             "same_answers": same_answers,
-            "falsely_claimed_non_identifiable": falsely_claimed}
+            "witness_claim": verdict["non_identifiable"],
+            "falsely_claimed_non_identifiable": verdict["non_identifiable"]}
 
 
 def negative_offsetting_completion_control(data, week_index=0):
@@ -473,8 +499,6 @@ def negative_offsetting_completion_control(data, week_index=0):
     week = data["weeks"][week_index]
     active = [(r[0], r[1]) for r in data["rules_hidden"][:week["week"]]]
     banned = {c for e, c in active if e == "no_restock"}
-    peers = peers_for_category(data, category)
-    before_proj = {a: observation_data_projection(data, v3.WEEKS, a) for a in peers}
     for pid in affected_products(data, category):
         rows = [r for r in week["ledgers"]["returns"]
                 if r["product"] == pid and r["return_code"] not in banned]
@@ -485,23 +509,24 @@ def negative_offsetting_completion_control(data, week_index=0):
                       if r["quantity"] > v3.QTY[0] and r is not plus), None)
         if plus is None or minus is None:
             continue
-        before_contrib = category_contribution(week, category, pid, active)
-        plus["quantity"] += 1
-        minus["quantity"] -= 1
-        try:
-            after_contrib = category_contribution(week, category, pid, active)
-            after_proj = {a: observation_data_projection(data, v3.WEEKS, a) for a in peers}
-            same_observations = after_proj == before_proj
-            same_answer = (after_contrib == before_contrib
-                           and week["ground_truth"][pid] == week["ground_truth"][pid])
-            return {"available": True, "same_answers": same_answer,
-                    "same_observations": same_observations,
-                    "falsely_claimed_non_identifiable": False}
-        finally:
-            plus["quantity"] -= 1
-            minus["quantity"] += 1
+        other = copy.deepcopy(data)
+        other_rows = [r for r in other["weeks"][week_index]["ledgers"]["returns"]
+                      if r["product"] == pid and r["return_code"] not in banned]
+        other_plus = next(r for r in other_rows
+                          if r["return_code"] == plus["return_code"])
+        other_minus = next(r for r in other_rows
+                           if r["return_code"] == minus["return_code"])
+        other_plus["quantity"] += 1
+        other_minus["quantity"] -= 1
+        verdict = witness_decision(data, other, week_index, category, pid)
+        same_answers = _closing_answers(data) == _closing_answers(other)
+        return {"available": True, "same_answers": same_answers,
+                "same_observations": verdict["observations_identical"],
+                "witness_claim": verdict["non_identifiable"],
+                "falsely_claimed_non_identifiable": verdict["non_identifiable"]}
     return {"available": False, "same_answers": False,
-            "same_observations": False, "falsely_claimed_non_identifiable": False}
+            "same_observations": False, "witness_claim": False,
+            "falsely_claimed_non_identifiable": False}
 
 
 def dev_seed_structural(seed, data=None, controls=True, observations=True):
@@ -530,6 +555,7 @@ def dev_seed_structural(seed, data=None, controls=True, observations=True):
         result["negative_offsetting_same_observations"] = int(offset["same_observations"])
         result["negative_offsetting_no_false_claim"] = int(
             not offset["falsely_claimed_non_identifiable"])
+        result["negative_offsetting_witness_claim"] = int(offset["witness_claim"])
     return result
 
 
@@ -545,7 +571,8 @@ def summarise_structural(records):
                 "negative_same_answers", "negative_offsetting_available",
                 "negative_offsetting_same_answers",
                 "negative_offsetting_same_observations",
-                "negative_offsetting_no_false_claim"):
+                "negative_offsetting_no_false_claim",
+                "negative_offsetting_witness_claim"):
         totals[key] = sum(r.get(key, 0) for r in records)
     blind = blind_statistics()
     gates = {

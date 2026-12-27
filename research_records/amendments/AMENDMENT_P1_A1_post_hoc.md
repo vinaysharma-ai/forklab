@@ -72,8 +72,10 @@ generator, the environment observation surface and reference arithmetic.
    null is a joint wild-cluster simulated null at the seed level that keeps each
    seed's residual vector across weeks, categories, products and both solvers
    together and sign-flips whole seeds, preserving within-seed and within-week
-   dependence. The Poisson-binomial result is reported alongside for
-   transparency.
+   dependence. This sign-flip bootstrap preserves empirical seed-block
+   covariance and relies on large-sample symmetry across the 1000 independent
+   seeds; it is not a full generative redraw of hidden worlds. The
+   Poisson-binomial result is reported alongside for transparency.
 3. Guessing accuracy on the same 24-product subset is at most
    `min(p0 + 1 percentage point, 3%)`, with a 99% Wilson upper bound below 4%.
    `p0` is measured on the same 24-product subset using the public-only

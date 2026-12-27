@@ -82,7 +82,11 @@ def main(argv=None) -> int:
     print("guessing", guessing["gates"],
           "guessing_pass =", guessing["guessing_pass"],
           "primary_null =", guessing["aggregate"]["primary_null"],
-          "dependence_flagged =", guessing["aggregate"]["dependence_flagged_by_holm"])
+          "empirical_dependence_flagged_by_holm =",
+          guessing["aggregate"]["empirical_dependence_flagged_by_holm"],
+          "memory_predictions_dependent =",
+          guessing["aggregate"]["memory_predictions_dependent"],
+          "joint_null_primary =", guessing["aggregate"]["joint_null_primary"])
     return 0
 
 
