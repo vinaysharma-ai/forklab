@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from . import audit_v3 as v3
+from . import audit_v3_adaption as v3_model
 from . import audit_v3_reference as ref
 from . import audit_v3_state as state_bridge
 from .engine import Branch, LocalMockEngine
@@ -224,24 +225,52 @@ class AuditV3Runner:
         )
 
         actions: dict[str, Any] = {}
+        failed_turns: dict[str, dict[str, Any]] = {}
         for agent_id in v3.AGENTS:
             observation = copy.deepcopy(observations[agent_id])
             try:
                 action, metadata = self._call_policy(agent_id, observation)
             except Exception as exc:
-                metadata = getattr(exc, "metadata", {}) or {}
+                provider = getattr(exc, "metadata", None)
+                if not isinstance(provider, dict):
+                    provider = {}
+                code = getattr(exc, "code", None)
+                if not isinstance(code, str) or not code:
+                    code = type(exc).__name__
+                terminal = (
+                    bool(getattr(exc, "terminal", False))
+                    or code in v3_model.TERMINAL_POLICY_ERROR_CODES
+                )
+                failure = {
+                    "error_type": type(exc).__name__,
+                    "error_code": code,
+                    "error": str(exc)[:1000],
+                    "retryable": bool(getattr(exc, "retryable", False)),
+                    "terminal": terminal,
+                }
+                failed_turns[agent_id] = failure
                 self._record(
-                    branch, "policy_error", agent_id,
-                    f"Policy call failed: {type(exc).__name__}",
-                    {
-                        "error_type": type(exc).__name__,
-                        "error": str(exc)[:1000],
-                        "provider": copy.deepcopy(metadata),
-                    },
+                    branch, "failed_turn", agent_id,
+                    f"Policy turn failed: {code}",
+                    {**failure, "provider": copy.deepcopy(provider)},
                     week=week_before, round_in_week=round_in_week,
                     global_round=global_round,
                 )
-                raise
+                if terminal:
+                    self._record(
+                        branch, "run_aborted", None,
+                        f"Run aborted: {code}",
+                        {
+                            "error_type": failure["error_type"],
+                            "error_code": code,
+                            "agent_id": agent_id,
+                            "terminal": True,
+                        },
+                        week=week_before, round_in_week=round_in_week,
+                        global_round=global_round,
+                    )
+                    raise
+                continue
             payload: dict[str, Any] = {"action": copy.deepcopy(action)}
             if metadata is not None:
                 payload["provider"] = copy.deepcopy(metadata)
@@ -255,13 +284,27 @@ class AuditV3Runner:
 
         log_before = len(environment.log)
         messages_before = len(environment.messages)
-        candidate_actions = {
-            agent_id: state_bridge.sanitize_action_for_environment(action)
-            for agent_id, action in actions.items()
-        }
+        candidate_actions: dict[str, Any] = {}
+        for agent_id in v3.AGENTS:
+            if agent_id in failed_turns:
+                candidate_actions[agent_id] = None
+            else:
+                candidate_actions[agent_id] = (
+                    state_bridge.sanitize_action_for_environment(
+                        actions[agent_id]))
         validation_errors: dict[str, str] = {}
         prepared_actions: dict[str, Any] = {}
-        for agent_id, candidate in candidate_actions.items():
+        for agent_id in v3.AGENTS:
+            candidate = candidate_actions[agent_id]
+            if agent_id in failed_turns:
+                reason = (
+                    f"policy failure "
+                    f"({failed_turns[agent_id]['error_code']})")
+                validation_errors[agent_id] = reason
+                prepared_actions[agent_id] = (
+                    state_bridge.rejected_action_for_environment(
+                        None, reason))
+                continue
             try:
                 state_bridge.validate_action_for_environment(
                     environment, agent_id, candidate)
@@ -290,6 +333,8 @@ class AuditV3Runner:
         application_order = [entry["agent"] for entry in new_log]
         message_cursor = 0
         for entry in new_log:
+            if entry["agent"] in failed_turns:
+                continue
             accepted = entry["result"] == "ok"
             kind = "action_accepted" if accepted else "action_rejected"
             text = (f"{entry['agent']} action accepted."
@@ -408,15 +453,61 @@ class AuditV3Runner:
         snapshot_hash = self.engine.save_snapshot(branch, snapshot_path)
         environment = state_bridge.environment_from_branch(branch)
         model_events = [e for e in branch.events if e["kind"] == "model_call"]
-        policy_errors = [e for e in branch.events if e["kind"] == "policy_error"]
+        failed_turn_events = [e for e in branch.events
+                              if e["kind"] == "failed_turn"]
         action_rejections = sum(e["kind"] == "action_rejected"
                                 for e in branch.events)
         accepted_actions = sum(e["kind"] == "action_accepted"
                                for e in branch.events)
+        provider_events = [
+            event for event in branch.events
+            if event["kind"] in ("model_call", "failed_turn")
+            and isinstance(event.get("data", {}).get("provider"), dict)
+            and event["data"]["provider"]
+        ]
+        usage_by_request_number: dict[str, Any] = {}
+        responses_rejected = 0
+        for event in provider_events:
+            provider = event["data"]["provider"]
+            if event["kind"] == "failed_turn" and (
+                    provider.get("response_received")
+                    or provider.get("http_status") is not None):
+                responses_rejected += 1
+            usage = provider.get("usage")
+            if isinstance(usage, dict) and usage:
+                request_number = provider.get("request_number")
+                key = (str(request_number) if request_number is not None
+                       else f"event_{event['event_id']}")
+                if key not in usage_by_request_number:
+                    usage_by_request_number[key] = copy.deepcopy(usage)
+        prompt_tokens = 0
+        completion_tokens = 0
+        for usage in usage_by_request_number.values():
+            prompt_tokens += int(usage.get("prompt_tokens", 0) or 0)
+            completion_tokens += int(usage.get("completion_tokens", 0) or 0)
+        failed_turn_codes: dict[str, int] = {}
+        for event in failed_turn_events:
+            code = (event.get("data", {}).get("error_code")
+                    or event.get("data", {}).get("error_type")
+                    or "unknown")
+            failed_turn_codes[code] = failed_turn_codes.get(code, 0) + 1
+        policy_status = None
+        status_fn = getattr(self.policy, "status", None)
+        if callable(status_fn):
+            try:
+                candidate_status = status_fn()
+            except Exception:
+                candidate_status = None
+            if isinstance(candidate_status, dict):
+                policy_status = copy.deepcopy(candidate_status)
+        request_count = getattr(self.policy, "request_count", 0)
+        if type(request_count) is not int:
+            request_count = 0
         summary = {
             "runner_version": "m2_v3_runner_1",
             "status": status,
             "policy": self._policy_name(self.policy),
+            "requested_model": getattr(self.policy, "model", None),
             "environment": v3.VERSION,
             "generator_version": v3.GENERATOR_VERSION,
             "state_format_version": state_bridge.STATE_FORMAT_VERSION,
@@ -435,7 +526,18 @@ class AuditV3Runner:
             "accepted_actions": accepted_actions,
             "action_rejections": action_rejections,
             "model_actions_returned": len(model_events),
-            "provider_errors": len(policy_errors),
+            "failed_turns": len(failed_turn_events),
+            "failed_turn_codes": failed_turn_codes,
+            "provider_errors": len(failed_turn_events),
+            "api_requests_attempted": request_count,
+            "api_responses_recorded": len(model_events) + responses_rejected,
+            "api_responses_rejected": responses_rejected,
+            "api_responses_with_usage": len(usage_by_request_number),
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "usage_by_request_number": usage_by_request_number,
+            "policy_status": policy_status,
             "snapshot_path": str(snapshot_path),
             "snapshot_state_sha256": snapshot_hash,
             "events_path": str(events_path),
