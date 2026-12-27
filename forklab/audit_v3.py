@@ -11,6 +11,7 @@ import random
 import string
 
 VERSION = "cumulative_stock_audit_v3"
+GENERATOR_VERSION = "cumulative_stock_audit_v3_rngfix_1"
 AGENTS = ("A1", "A2", "A3", "A4")
 CATEGORIES = ("opening", "deliveries", "sales", "returns")
 PRODUCT_IDS = tuple(f"P{i:02d}" for i in range(1, 36))
@@ -30,10 +31,26 @@ PUBLIC_RULES = (
 )
 
 
+class _DomainStream(random.Random):
+    """Random stream that remembers its domain for deterministic sub-streams."""
+
+    def __init__(self, seed: int, name: str, week: int = 0, attempt: int = 0):
+        key = f"{VERSION}|{GENERATOR_VERSION}|{seed}|{name}|{week}|{attempt}".encode()
+        super().__init__(int.from_bytes(hashlib.sha256(key).digest(), "big"))
+        self.domain = (seed, name, week, attempt)
+
+
 def stream(seed: int, name: str, week: int = 0, attempt: int = 0) -> random.Random:
     """Domain-separated, independent random stream."""
-    key = f"{VERSION}|{seed}|{name}|{week}|{attempt}".encode()
-    return random.Random(int.from_bytes(hashlib.sha256(key).digest(), "big"))
+    return _DomainStream(seed, name, week, attempt)
+
+
+def _field_stream(parent: random.Random, field: str) -> random.Random:
+    """Independent child stream for one field within a product/week domain."""
+    if not isinstance(parent, _DomainStream):
+        raise TypeError("field streams require a stream() object")
+    seed, name, week, attempt = parent.domain
+    return stream(seed, f"{name}|{field}", week, attempt)
 
 
 def digest(obj) -> str:
@@ -133,21 +150,29 @@ def consistent_for_single_agent(category, ledgers, cal_ids, figures, known, code
 
 # ---------------------------------------------------------------- generator
 def _product_rows(rng: random.Random, pid: str, codes: dict, calibration: bool) -> dict:
+    opening_rng = _field_stream(rng, "opening")
+    delivery_qty_rng = _field_stream(rng, "delivery_quantity")
+    delivery_pack_rng = _field_stream(rng, "delivery_pack_size")
+    return_qty_rng = _field_stream(rng, "return_quantity")
+    sales_total_rng = _field_stream(rng, "sales_total")
+    sales_split_rng = _field_stream(rng, "sales_split")
+
     lo_o, hi_o = OPENING_CALIBRATION if calibration else OPENING_SCORED
-    opening = rng.randint(lo_o, hi_o)
-    pack = rng.choice(PACK_SIZES)
-    deliveries = [{"product": pid, "quantity": rng.randint(*QTY), "unit_code": c, "pack_size": pack}
+    opening = opening_rng.randint(lo_o, hi_o)
+    pack = delivery_pack_rng.choice(PACK_SIZES)
+    deliveries = [{"product": pid, "quantity": delivery_qty_rng.randint(*QTY),
+                   "unit_code": c, "pack_size": pack}
                   for c in codes["unit"]]
-    returns = [{"product": pid, "quantity": rng.randint(*QTY), "return_code": c}
+    returns = [{"product": pid, "quantity": return_qty_rng.randint(*QTY), "return_code": c}
                for c in codes["return"]]
     sales = []  # transaction IDs are assigned later
     for c in codes["sale"]:
-        total = rng.randint(*QTY)
-        k = min(total, rng.randint(1, 3))
-        if k == 2 and total % 2 == 0 and rng.random() < 0.4:
+        total = sales_total_rng.randint(*QTY)
+        k = min(total, sales_split_rng.randint(1, 3))
+        if k == 2 and total % 2 == 0 and sales_split_rng.random() < 0.4:
             parts = [total // 2, total // 2]          # distinct transactions, equal quantity
         else:
-            cuts = sorted(rng.sample(range(1, total), k - 1))
+            cuts = sorted(sales_split_rng.sample(range(1, total), k - 1))
             parts = [b - a for a, b in zip([0] + cuts, cuts + [total])]
         sales += [{"product": pid, "quantity": q, "sale_code": c} for q in parts]
     return {"opening": opening, "deliveries": deliveries, "returns": returns, "sales": sales}
@@ -157,7 +182,9 @@ def _assemble(seed, week, per_product) -> dict:
     """Assign transaction IDs, add exact duplicate rows and shuffle row order."""
     ids = stream(seed, "transaction_ids", week)
     dup = stream(seed, "duplicates", week)
-    order = stream(seed, "row_order", week)
+    sales_order = stream(seed, "row_order:sales", week)
+    deliveries_order = stream(seed, "row_order:deliveries", week)
+    returns_order = stream(seed, "row_order:returns", week)
     sales = [dict(row) for pid in PRODUCT_IDS for row in per_product[pid]["sales"]]
     for row, number in zip(sales, ids.sample(range(1000, 10000), len(sales))):
         row["transaction_id"] = f"T{number}"
@@ -165,8 +192,9 @@ def _assemble(seed, week, per_product) -> dict:
     sales += copies
     deliveries = [dict(r) for p in PRODUCT_IDS for r in per_product[p]["deliveries"]]
     returns = [dict(r) for p in PRODUCT_IDS for r in per_product[p]["returns"]]
-    for rows in (sales, deliveries, returns):
-        order.shuffle(rows)
+    sales_order.shuffle(sales)
+    deliveries_order.shuffle(deliveries)
+    returns_order.shuffle(returns)
     return {"opening": {p: per_product[p]["opening"] for p in PRODUCT_IDS},
             "deliveries": deliveries, "sales": sales, "returns": returns}
 
@@ -213,7 +241,7 @@ def generate_dataset(seed: int) -> dict:
                       "ground_truth": {p: closing_stock(ledgers, p, active) for p in scored}})
 
     data = {
-        "version": VERSION, "seed": seed, "codes": codes,
+        "version": VERSION, "generator_version": GENERATOR_VERSION, "seed": seed, "codes": codes,
         "calibration_ids": cal_ids, "scored_ids": scored,
         "owned": {a: sorted(shuffled[i * N_OWNED:(i + 1) * N_OWNED]) for i, a in enumerate(AGENTS)},
         "category_of": dict(zip(AGENTS, cats)),
@@ -221,7 +249,8 @@ def generate_dataset(seed: int) -> dict:
         "weeks": weeks,
     }
     data["manifest"] = {
-        "dataset_sha256": digest(data), "rejections": rejections,
+        "dataset_sha256": digest(data), "generator_version": GENERATOR_VERSION,
+        "rejections": rejections,
         "ranges": {"opening_scored": OPENING_SCORED, "opening_calibration": OPENING_CALIBRATION,
                    "quantity": QTY, "pack_sizes": PACK_SIZES},
     }
@@ -231,7 +260,8 @@ def generate_dataset(seed: int) -> dict:
 def generator_manifest() -> dict:
     with open(__file__, "rb") as handle:
         source = hashlib.sha256(handle.read()).hexdigest()
-    return {"version": VERSION, "source_sha256": source, "public_rules": PUBLIC_RULES}
+    return {"version": VERSION, "generator_version": GENERATOR_VERSION,
+            "source_sha256": source, "public_rules": PUBLIC_RULES}
 
 
 # ---------------------------------------------------------------- environment

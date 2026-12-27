@@ -60,12 +60,10 @@ class DocumentedLimitTests(unittest.TestCase):
         env = v3.AuditV3(17)
         self.assertEqual(leaks.seed_search(env.observation("A2"), range(2000)), [17])
 
-    @unittest.expectedFailure
     def test_known_flaw_shared_shuffle_stream(self):
         changed = [leaks.row_order_channel(s) for s in range(40)]
         self.assertFalse(any(c["deliveries"] or c["returns"] for c in changed))
 
-    @unittest.expectedFailure
     def test_known_flaw_shared_product_stream(self):
         codes = v3.generate_dataset(1)["codes"]
         more = dict(codes, unit=codes["unit"] + ["ZZ"])      # only deliveries should change
