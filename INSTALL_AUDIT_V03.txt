@@ -1,0 +1,33 @@
+ForkLab Audit v0.3 installation
+
+1. Close any running ForkLab process.
+2. Open PowerShell:
+
+   cd D:\Projects\forklab
+
+3. Back up the files this patch replaces:
+
+   Copy-Item .\forklab\audit.py .\forklab\audit.py.v02.bak -Force
+   Copy-Item .\forklab\audit_solver.py .\forklab\audit_solver.py.v02.bak -Force
+   Copy-Item .\forklab\audit_runner.py .\forklab\audit_runner.py.v02.bak -Force
+   Copy-Item .\forklab\__main__.py .\forklab\__main__.py.v02.bak -Force
+   Copy-Item .\tests\test_audit.py .\tests\test_audit.py.v02.bak -Force
+   Copy-Item .\tests\test_audit_solver.py .\tests\test_audit_solver.py.v02.bak -Force
+
+4. Extract the ZIP into D:\Projects\forklab:
+
+   Expand-Archive -Path "E:\Downloads\forklab_audit_v03_patch.zip" -DestinationPath "D:\Projects\forklab" -Force
+
+5. Run the offline test suite:
+
+   python -m unittest discover -s tests -v
+
+6. Run the no-API message-driven inference benchmark:
+
+   python -m forklab audit-infer-demo --seed 20261224 --output runs\audit-infer-demo-v03
+
+Expected: all tests pass; five weeks each score 40/40; message-driven reference policy finishes by individual turn 13; zero files and file reads; zero rejected actions; zero overwrites.
+
+No Adaption API calls are made.
+
+Important: this is a scripted reference policy, not an LLM. It does not demonstrate natural file creation or praise effects.

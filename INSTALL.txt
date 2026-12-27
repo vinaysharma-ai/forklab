@@ -1,0 +1,18 @@
+ForkLab cumulative stock-audit environment v0.1
+
+1. Make sure your existing project is at D:\Projects\forklab.
+2. Back up the two files that this patch replaces:
+
+   Copy-Item .\forklab\__main__.py .\forklab\__main__.py.before_audit.bak
+
+3. Extract this ZIP into D:\Projects\forklab with overwrite enabled.
+4. From D:\Projects\forklab run:
+
+   python -m unittest discover -s tests -v
+   python -m forklab audit-check --seed 20261224
+   python -m forklab audit-pass-demo --seed 20261224 --rounds 20 --output runs\audit-pass-demo
+
+All three commands are local and make no API calls.
+
+Do not run inventory-llm-run or any Adaption command for this new environment.
+The first live model run is not ready. A message-only solver is still required.

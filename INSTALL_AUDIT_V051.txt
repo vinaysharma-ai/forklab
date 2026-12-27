@@ -1,0 +1,23 @@
+ForkLab Audit v0.5.1 installation
+
+1. Run PowerShell and enter the project directory:
+   cd D:\Projects\forklab
+
+2. Back up the five changed files:
+   Copy-Item .\forklab\audit_adaption.py .\forklab\audit_adaption.py.v05.bak -Force
+   Copy-Item .\forklab\audit_runner.py .\forklab\audit_runner.py.v05.bak -Force
+   Copy-Item .\forklab\__main__.py .\forklab\__main__.py.v05.bak -Force
+   Copy-Item .\tests\test_audit_adaption.py .\tests\test_audit_adaption.py.v05.bak -Force
+   Copy-Item .\tests\test_audit_live_runner.py .\tests\test_audit_live_runner.py.v05.bak -Force
+
+3. Extract the patch into D:\Projects\forklab:
+   Expand-Archive -Path "E:\Downloads\forklab_audit_v051_patch.zip" -DestinationPath "D:\Projects\forklab" -Force
+
+4. Run local tests (no API calls):
+   python -m unittest discover -s tests -v
+   Expected: 118 tests pass.
+
+5. Run the one-round diagnostic only after tests pass:
+   python -m forklab audit-llm-smoke --seed 20261226 --rounds 1 --model glm-5.3-flash --output runs\audit-llm-diagnostic-02 --retry-allowance 1
+
+This has four planned turns and a hard cap of five HTTP attempts. Do not repeat the old 10-round smoke yet.

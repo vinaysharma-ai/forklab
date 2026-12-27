@@ -1,0 +1,1 @@
+Download forklab_audit_v053_patch.zip to E:\Downloads, then follow the PowerShell installation and test instructions in README_AUDIT_V053.md. Run the bounded live diagnostic only after all 121 offline tests pass.

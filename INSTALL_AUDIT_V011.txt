@@ -1,0 +1,12 @@
+ForkLab Audit v0.1.1 — narrow offline correction
+
+Run from D:\Projects\forklab:
+
+Copy-Item .\forklab\audit.py .\forklab\audit.py.v010.bak
+Copy-Item .\tests\test_audit.py .\tests\test_audit.py.v010.bak
+Expand-Archive -Path "E:\Downloads\forklab_audit_v011_patch.zip" -DestinationPath "D:\Projects\forklab" -Force
+python -m unittest discover -s tests -v
+python -m forklab audit-check --seed 20261224
+
+Only forklab\audit.py and tests\test_audit.py are overwritten.
+No API calls are made. Do not run Adaption yet.

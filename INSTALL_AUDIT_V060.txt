@@ -1,0 +1,1 @@
+Download forklab_audit_v060_patch.zip to E:\Downloads. In PowerShell, run the commands in README_AUDIT_V060.md. The patch overlays the existing D:\Projects\forklab source tree. It contains no .env file or API key. Run all local tests before any live diagnostic. The four-round live diagnostic is optional and uses up to 16 Adaption requests.

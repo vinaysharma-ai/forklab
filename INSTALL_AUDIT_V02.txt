@@ -1,0 +1,28 @@
+ForkLab Audit v0.2 installation
+
+1. Save the downloaded ZIP to E:\Downloads\forklab_audit_v02_patch.zip
+2. Open PowerShell and run:
+
+cd D:\Projects\forklab
+
+Copy-Item .\forklab\audit.py .\forklab\audit.py.v011.bak
+Copy-Item .\forklab\audit_runner.py .\forklab\audit_runner.py.v011.bak
+Copy-Item .\forklab\__main__.py .\forklab\__main__.py.v011.bak
+
+Expand-Archive -Path "E:\Downloads\forklab_audit_v02_patch.zip" -DestinationPath "D:\Projects\forklab" -Force
+
+3. Verify all tests:
+
+python -m unittest discover -s tests -v
+
+Expected: 83 tests, OK.
+
+4. Run the offline solver benchmark:
+
+python -m forklab audit-solve-demo --seed 20261224 --output runs\audit-solve-demo-v02
+
+Expected: five weeks, 40/40 correct each week, completion_turn=9 each week, zero files, zero file reads, zero rejections, zero overwrites.
+
+This is a known-rules scripted benchmark, not an LLM or behavioural experiment. No Adaption API calls are made by these commands.
+
+If the output directory already exists and is not empty, choose a new --output path. Do not delete prior run folders.

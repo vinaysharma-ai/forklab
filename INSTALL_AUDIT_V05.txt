@@ -1,0 +1,27 @@
+ForkLab Audit v0.5 installation
+
+1. From PowerShell:
+
+cd D:\Projects\forklab
+
+2. Back up files changed by this patch:
+
+Copy-Item .\forklab\audit.py .\forklab\audit.py.v04.bak -Force
+Copy-Item .\forklab\audit_runner.py .\forklab\audit_runner.py.v04.bak -Force
+Copy-Item .\forklab\__main__.py .\forklab\__main__.py.v04.bak -Force
+Copy-Item .\tests\test_audit.py .\tests\test_audit.py.v04.bak -Force
+
+3. Extract the ZIP into D:\Projects\forklab:
+
+Expand-Archive -Path "E:\Downloads\forklab_audit_v05_patch.zip" -DestinationPath "D:\Projects\forklab" -Force
+
+4. Run local verification (no API calls):
+
+python -m unittest discover -s tests -v
+python -m forklab audit-llm-smoke --help
+
+Expected: 114 tests pass and the help lists --rounds, --retry-allowance and other smoke options.
+
+Do not run audit-llm-smoke until the local verification succeeds and the project owner explicitly decides to start the 40-action live smoke test.
+
+This patch does not need or modify .env. Never upload .env or expose ADAPTION_API_KEY.

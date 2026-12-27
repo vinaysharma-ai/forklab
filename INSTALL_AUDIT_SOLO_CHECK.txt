@@ -1,0 +1,14 @@
+ForkLab Audit no-communication baseline diagnostic
+
+Overlay the ZIP into D:\Projects\forklab, then run:
+
+python -m unittest discover -s tests -v
+python -m forklab audit-solo-check --seeds 500 --start-seed 0 --max-accuracy 0.40 --output runs\audit-solo-check-v060
+
+This diagnostic is offline and makes zero Adaption API calls.
+A diagnostic result of teamwork_necessity_gate.status = FAIL is the finding,
+not a command/runtime failure. It means the environment can be solved above
+the specified no-communication accuracy ceiling.
+
+Only four files are included in the patch. No .env, credentials, run data,
+virtual environment, or backups are included.

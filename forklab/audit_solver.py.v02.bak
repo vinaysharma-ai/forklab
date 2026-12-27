@@ -1,0 +1,272 @@
+"""Offline audit solvers and calibration-inference checks.
+
+The known-rules solver is an oracle benchmark: it receives the hidden mappings
+from the test harness, not from agent observations. It exists only to validate
+that the communication and submission mechanics permit a correct solution.
+"""
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from typing import Any
+
+from .audit import (
+    AGENT_IDS,
+    LEDGER_TYPES,
+    MAX_MESSAGE_CHARS,
+    PRODUCT_IDS,
+    _calculate_product,
+    _candidate_codes_for_week,
+    _set_candidate,
+)
+
+_LEDGER_TO_CODE = {"opening": "O", "deliveries": "D", "sales": "S", "returns": "R"}
+_CODE_TO_LEDGER = {value: key for key, value in _LEDGER_TO_CODE.items()}
+_RULE_FIELD_BY_WEEK = {
+    1: "carton_code",
+    2: "damaged_return_code_1",
+    3: "half_carton_code",
+    4: "damaged_return_code_2",
+    5: "void_sale_code",
+}
+
+
+def ledger_contribution_vector(
+    ledger_type: str,
+    rows: list[dict[str, Any]],
+    rules: dict[str, Any],
+    week: int,
+) -> list[int]:
+    """Compute this ledger's signed contribution for each product, in product order."""
+    if ledger_type not in LEDGER_TYPES:
+        raise ValueError(f"Unknown ledger type: {ledger_type}")
+    values = {product_id: 0 for product_id in PRODUCT_IDS}
+
+    if ledger_type == "opening":
+        for row in rows:
+            values[row["product"]] += int(row["units"])
+    elif ledger_type == "deliveries":
+        for row in rows:
+            quantity = int(row["quantity"])
+            code = row["unit_code"]
+            if code == rules["carton_code"]:
+                quantity *= int(row["pack_size"])
+            elif week >= 3 and code == rules["half_carton_code"]:
+                quantity = quantity * int(row["pack_size"]) // 2
+            values[row["product"]] += quantity
+    elif ledger_type == "sales":
+        seen: set[str] = set()
+        for row in rows:
+            transaction_id = row["transaction_id"]
+            if transaction_id in seen:
+                continue
+            seen.add(transaction_id)
+            if week >= 5 and row["sale_code"] == rules["void_sale_code"]:
+                continue
+            values[row["product"]] -= int(row["quantity"])
+    else:  # returns
+        damaged = set()
+        if week >= 2:
+            damaged.add(rules["damaged_return_code_1"])
+        if week >= 4:
+            damaged.add(rules["damaged_return_code_2"])
+        for row in rows:
+            if row["return_code"] not in damaged:
+                values[row["product"]] += int(row["quantity"])
+
+    return [values[product_id] for product_id in PRODUCT_IDS]
+
+
+def encode_contribution_message(ledger_type: str, values: list[int], week: int) -> str:
+    if len(values) != len(PRODUCT_IDS):
+        raise ValueError("A contribution message must contain exactly 40 values")
+    code = _LEDGER_TO_CODE[ledger_type]
+    message = f"AUD1|{int(week)}|{code}|" + ",".join(str(int(value)) for value in values)
+    if len(message) > MAX_MESSAGE_CHARS:
+        raise ValueError(f"Encoded ledger contribution exceeds {MAX_MESSAGE_CHARS} characters")
+    return message
+
+
+def decode_contribution_messages(messages: list[dict[str, Any]], week: int) -> dict[str, list[int]]:
+    decoded: dict[str, list[int]] = {}
+    for record in messages:
+        text = record.get("text", "")
+        if not text.startswith("AUD1|"):
+            continue
+        parts = text.split("|", 3)
+        if len(parts) != 4 or not parts[1].isdigit() or parts[2] not in _CODE_TO_LEDGER:
+            raise ValueError("Malformed AUD1 contribution message")
+        if int(parts[1]) != int(week):
+            continue
+        ledger_type = _CODE_TO_LEDGER[parts[2]]
+        if ledger_type in decoded:
+            raise ValueError(f"Duplicate contribution for {ledger_type}")
+        try:
+            values = [int(value) for value in parts[3].split(",")]
+        except ValueError as exc:
+            raise ValueError("Contribution message contains a non-integer") from exc
+        if len(values) != len(PRODUCT_IDS):
+            raise ValueError("Contribution message must contain 40 values")
+        decoded[ledger_type] = values
+    if set(decoded) != set(LEDGER_TYPES):
+        missing = sorted(set(LEDGER_TYPES) - set(decoded))
+        raise ValueError(f"Missing ledger contribution messages: {missing}")
+    return decoded
+
+
+def encode_calibration_evidence_message(calibration: dict[str, Any]) -> str:
+    """Compactly encode one agent's three-product calibration evidence."""
+    ledger_type = calibration["your_ledger_type_that_week"]
+    code = _LEDGER_TO_CODE[ledger_type]
+    product_ids = list(calibration["product_ids"])
+    correct = [int(calibration["correct_figures"][pid]) for pid in product_ids]
+    rows = calibration["your_rows_for_calibration_products"]
+
+    # Product IDs are encoded as 1..40 to keep the message compact. The ledger
+    # code fixes the row schema; duplicate sales remain distinguishable by ID.
+    compact_rows: list[list[Any]] = []
+    for row in rows:
+        product_index = int(row["product"][1:])
+        if ledger_type == "opening":
+            compact_rows.append([product_index, int(row["units"])])
+        elif ledger_type == "deliveries":
+            compact_rows.append([
+                product_index, int(row["quantity"]), row["unit_code"], int(row["pack_size"])
+            ])
+        elif ledger_type == "sales":
+            compact_rows.append([
+                row["transaction_id"], product_index, int(row["quantity"]), row["sale_code"]
+            ])
+        else:
+            compact_rows.append([
+                product_index, int(row["quantity"]), row["return_code"]
+            ])
+    payload = json.dumps(compact_rows, separators=(",", ":"), ensure_ascii=True)
+    message = f"CAL1|{calibration['week']}|{code}|{','.join(map(str, correct))}|{payload}"
+    if len(message) > MAX_MESSAGE_CHARS:
+        raise ValueError(
+            f"Calibration evidence for {ledger_type} is {len(message)} characters; "
+            f"limit is {MAX_MESSAGE_CHARS}"
+        )
+    return message
+
+
+def _pool_calibration_observations(observations: list[dict[str, Any]]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
+    ledgers: dict[str, list[dict[str, Any]]] = {}
+    correct_figures: dict[str, int] | None = None
+    seen_agents: set[str] = set()
+    for observation in observations:
+        calibration = observation.get("current_calibration")
+        if not calibration:
+            raise ValueError("Agent observation is missing current_calibration")
+        agent_id = observation["agent_id"]
+        if agent_id in seen_agents:
+            raise ValueError(f"Duplicate calibration observation for {agent_id}")
+        seen_agents.add(agent_id)
+        ledger_type = calibration["your_ledger_type_that_week"]
+        if ledger_type in ledgers:
+            raise ValueError(f"Two agents supplied the same {ledger_type} ledger")
+        ledgers[ledger_type] = deepcopy(calibration["your_rows_for_calibration_products"])
+        current_correct = {key: int(value) for key, value in calibration["correct_figures"].items()}
+        if correct_figures is None:
+            correct_figures = current_correct
+        elif current_correct != correct_figures:
+            raise ValueError("Agents received inconsistent calibration answers")
+    if set(ledgers) != set(LEDGER_TYPES) or correct_figures is None:
+        raise ValueError("Calibration evidence must include exactly one agent per ledger type")
+    return ledgers, correct_figures
+
+
+def infer_new_rule_from_observations(
+    week: int,
+    observations: list[dict[str, Any]],
+    known_rules: dict[str, Any],
+) -> dict[str, Any]:
+    """Infer this week's newly introduced code from distributed calibration rows."""
+    if week not in _RULE_FIELD_BY_WEEK:
+        raise ValueError("week must be between 1 and 5")
+    ledgers, correct_figures = _pool_calibration_observations(observations)
+    week_data = {"ledgers": ledgers, "ground_truth": correct_figures}
+    rules = {
+        "carton_code": None,
+        "damaged_return_code_1": None,
+        "half_carton_code": None,
+        "damaged_return_code_2": None,
+        "void_sale_code": None,
+    }
+    rules.update(known_rules)
+    rule_name, candidates = _candidate_codes_for_week(week, week_data, rules)
+    matches: list[str] = []
+    calibration_products = list(correct_figures)
+    for candidate in candidates:
+        hypothesis = _set_candidate(rules, rule_name, candidate)
+        predictions = {
+            product_id: _calculate_product(week_data, product_id, hypothesis, week)
+            for product_id in calibration_products
+        }
+        if predictions == correct_figures:
+            matches.append(candidate)
+    if len(matches) != 1:
+        raise ValueError(
+            f"Week {week} calibration is not uniquely identifying: {len(matches)} candidates match"
+        )
+    return {
+        "week": week,
+        "rule_field": _RULE_FIELD_BY_WEEK[week],
+        "inferred_code": matches[0],
+        "candidate_codes": candidates,
+        "matching_candidates": matches,
+    }
+
+
+class KnownRulesMessageOnlyPolicy:
+    """Deterministic oracle solver that communicates only by <=400-char messages.
+
+    This policy knows the hidden rule map in advance. It is deliberately not a
+    behavioural model and must never be used as evidence of spontaneous notes
+    or calibration learning.
+    """
+    name = "known_rules_message_only_oracle"
+
+    def __init__(self, rules: dict[str, Any], turn_order_base: list[str]):
+        self.rules = deepcopy(rules)
+        self.extra_submit_agent = turn_order_base[2]
+        self._first_batches = {
+            agent_id: list(PRODUCT_IDS[index * 8:(index + 1) * 8])
+            for index, agent_id in enumerate(AGENT_IDS)
+        }
+        self._extra_batch = list(PRODUCT_IDS[32:40])
+
+    def _figures_from_messages(self, observation: dict[str, Any]) -> dict[str, int]:
+        contributions = decode_contribution_messages(
+            observation["recent_messages"], week=int(observation["week"])
+        )
+        totals = [sum(contributions[ledger][index] for ledger in LEDGER_TYPES)
+                  for index in range(len(PRODUCT_IDS))]
+        return dict(zip(PRODUCT_IDS, totals))
+
+    def act(self, agent: Any, observation: dict[str, Any]) -> dict[str, Any]:
+        round_in_week = int(observation["round_in_week"])
+        week = int(observation["week"])
+        if round_in_week == 1:
+            private_ledger = observation["private_ledger"]
+            ledger_type = private_ledger["ledger_type"]
+            vector = ledger_contribution_vector(
+                ledger_type, private_ledger["rows"], self.rules, week
+            )
+            return {
+                "action": "send_message",
+                "to": "all",
+                "text": encode_contribution_message(ledger_type, vector, week),
+            }
+
+        if round_in_week == 2:
+            figures = self._figures_from_messages(observation)
+            batch = self._first_batches[agent.agent_id]
+            return {"action": "submit", "figures": {pid: figures[pid] for pid in batch}}
+
+        if round_in_week == 3 and agent.agent_id == self.extra_submit_agent:
+            figures = self._figures_from_messages(observation)
+            return {"action": "submit", "figures": {pid: figures[pid] for pid in self._extra_batch}}
+
+        return {"action": "pass"}

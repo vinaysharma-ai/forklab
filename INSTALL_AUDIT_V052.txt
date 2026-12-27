@@ -1,0 +1,5 @@
+1) Back up the three files named in README_AUDIT_V052.md.
+2) Extract forklab_audit_v052_patch.zip into D:\Projects\forklab.
+3) Run: python -m unittest discover -s tests -v
+4) Run: python -m forklab audit-llm-smoke --help
+5) Only after both local checks pass, run the one-round diagnostic exactly as documented in README_AUDIT_V052.md.
