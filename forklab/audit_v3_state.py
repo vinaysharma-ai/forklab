@@ -360,13 +360,19 @@ def validate_v3_snapshot_payload(
                  "snapshot state hash mismatch")
         _require(payload.get("events_sha256") == _digest(events),
                  "snapshot events hash mismatch")
-    expected_manifest = protected_manifest(task_state)
+    metadata = raw_state.get("metadata")
+    manifest_context = None
+    if isinstance(metadata, dict) and "manifest_context" in metadata:
+        manifest_context = metadata["manifest_context"]
+        _require(isinstance(manifest_context, dict),
+                 "snapshot metadata manifest_context must be an object")
+    expected_manifest = protected_manifest(
+        task_state, manifest_context=manifest_context)
     _require(payload.get("protected_manifest") == expected_manifest,
              "snapshot protected_manifest mismatch")
     _require(payload.get("protected_manifest_sha256")
              == manifest_sha256(expected_manifest),
              "snapshot protected_manifest_sha256 mismatch")
-    metadata = raw_state.get("metadata")
     if isinstance(metadata, dict):
         if "state_format_version" in metadata:
             _require(metadata["state_format_version"] == STATE_FORMAT_VERSION,
@@ -376,11 +382,13 @@ def validate_v3_snapshot_payload(
                      == task_state["dataset_sha256"],
                      "snapshot metadata dataset_sha256 mismatch")
         if "opaque_manifest" in metadata:
-            _require(metadata["opaque_manifest"] == opaque_manifest(task_state),
+            _require(metadata["opaque_manifest"] == opaque_manifest(
+                task_state, manifest_context=manifest_context),
                      "snapshot metadata opaque_manifest mismatch")
         if "opaque_manifest_sha256" in metadata:
             _require(metadata["opaque_manifest_sha256"]
-                     == manifest_sha256(opaque_manifest(task_state)),
+                     == manifest_sha256(opaque_manifest(
+                         task_state, manifest_context=manifest_context)),
                      "snapshot metadata opaque_manifest_sha256 mismatch")
     validate_event_records(events, raw_state, v3_context=True)
 
@@ -422,7 +430,11 @@ def store_environment_in_branch(branch: Branch, environment: v3.AuditV3) -> Bran
     state = serialize_environment(environment)
     branch.state.task_state = state
     branch.state.round_number = global_round(environment)
-    manifest = opaque_manifest(state)
+    context = branch.state.metadata.get("manifest_context")
+    manifest = opaque_manifest(
+        state,
+        manifest_context=context if isinstance(context, dict) else None,
+    )
     branch.state.metadata.update({
         "environment": v3.VERSION,
         "generator_version": v3.GENERATOR_VERSION,

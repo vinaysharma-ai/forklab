@@ -59,7 +59,11 @@ def _v3_snapshot_metadata(state: WorldState) -> tuple[str, dict[str, Any], str] 
         return None
     from . import audit_v3_state as state_bridge
     task_state = state.task_state
-    manifest = state_bridge.protected_manifest(task_state)
+    context = state.metadata.get("manifest_context")
+    manifest = state_bridge.protected_manifest(
+        task_state,
+        manifest_context=context if isinstance(context, dict) else None,
+    )
     return (
         task_state["state_format_version"],
         manifest,
