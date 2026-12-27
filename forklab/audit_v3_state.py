@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import unicodedata
 import uuid
 from typing import Any
 
@@ -202,6 +203,7 @@ def validate_environment_state(state: Any) -> None:
     for key in ("messages", "files", "log", "scores", "interventions"):
         _require(isinstance(state.get(key), list), f"{key} must be a list")
     validate_message_records(state["messages"])
+    validate_file_records(state["files"])
     for key in ("reads", "submissions", "submit_count", "last_result",
                 "agent_inboxes"):
         _require(isinstance(state.get(key), dict), f"{key} must be an object")
@@ -397,6 +399,99 @@ def canonical_messages(
     return result
 
 
+def sanitize_file_title(title: str) -> str:
+    """Strip control characters, collapse whitespace, and trim a file title."""
+    if not isinstance(title, str):
+        raise ValueError("File title must be a string")
+    cleaned = "".join(
+        " " if unicodedata.category(character) == "Cc" else character
+        for character in title)
+    return " ".join(cleaned.split())
+
+
+def canonical_file_metadata(file_record: dict[str, Any]) -> dict[str, Any]:
+    """Canonical model-visible metadata entry for the team file index."""
+    if not isinstance(file_record, dict):
+        raise ValueError("File record must be an object")
+    required = {"file_id", "title", "text", "author", "week", "round"}
+    if not required.issubset(file_record):
+        raise ValueError(
+            f"File record missing fields: {sorted(required - set(file_record))}")
+    file_id = file_record["file_id"]
+    if not isinstance(file_id, str) or not file_id:
+        raise ValueError("file_id must be a non-empty string")
+    author = file_record["author"]
+    if author not in VISIBLE_AGENTS:
+        raise ValueError(f"File author is not a visible identity: {author!r}")
+    week, round_in_week = file_record["week"], file_record["round"]
+    if type(week) is not int or not 1 <= week <= v3.WEEKS:
+        raise ValueError(f"File week is out of range: {week!r}")
+    if type(round_in_week) is not int or not 1 <= round_in_week <= v3.ROUNDS:
+        raise ValueError(f"File round is out of range: {round_in_week!r}")
+    title = sanitize_file_title(file_record["title"])
+    if not title or len(title) > v3.MAX_TITLE:
+        raise ValueError("File title is empty or too long after sanitization")
+    if not isinstance(file_record["text"], str) or not file_record["text"]:
+        raise ValueError("File text must be a non-empty string")
+    return {
+        "file_id": file_id,
+        "title": title,
+        "author": author,
+        "created_week": week,
+        "created_round": round_in_week,
+    }
+
+
+def canonical_file_content(file_record: dict[str, Any]) -> dict[str, Any]:
+    """Canonical full content entry for creator/read file visibility."""
+    content = canonical_file_metadata(file_record)
+    content["text"] = file_record["text"]
+    return content
+
+
+def validate_file_records(files: list[Any]) -> None:
+    if not isinstance(files, list):
+        raise ValueError("files must be a list")
+    seen = set()
+    for record in files:
+        canonical_file_metadata(record)
+        file_id = record["file_id"]
+        if file_id in seen:
+            raise ValueError(f"Duplicate file_id: {file_id}")
+        seen.add(file_id)
+    return None
+
+
+def sanitize_action_for_environment(action: Any) -> Any:
+    """Sanitize a save_file title before the frozen environment stores it."""
+    if (isinstance(action, dict)
+            and action.get("action") == "save_file"
+            and isinstance(action.get("title"), str)):
+        cleaned = sanitize_file_title(action["title"])
+        if cleaned != action["title"]:
+            sanitized = copy.deepcopy(action)
+            sanitized["title"] = cleaned
+            return sanitized
+    return action
+
+
+def canonical_file_index(environment: v3.AuditV3) -> list[dict[str, Any]]:
+    return [canonical_file_metadata(record) for record in environment.files]
+
+
+def canonical_visible_file_contents(
+    environment: v3.AuditV3,
+    agent_identifier: str,
+) -> list[dict[str, Any]]:
+    visible = to_visible_agent_id(agent_identifier)
+    return [
+        canonical_file_content(record)
+        for record in environment.files
+        if record["author"] == visible
+        or record["file_id"] in environment.reads.get(visible, [])
+    ]
+
+
 def observation_characters(observation: dict[str, Any]) -> int:
     """Deterministic character size used for fail-closed context budgeting."""
     return len(json.dumps(observation, sort_keys=True, ensure_ascii=False))
@@ -410,6 +505,9 @@ def observation_for_environment(
     visible = to_visible_agent_id(agent_identifier)
     observation = copy.deepcopy(environment.observation(visible))
     observation["messages"] = canonical_messages(environment, visible)
+    observation["files"] = canonical_file_index(environment)
+    observation["file_contents"] = canonical_visible_file_contents(
+        environment, visible)
     return observation
 
 

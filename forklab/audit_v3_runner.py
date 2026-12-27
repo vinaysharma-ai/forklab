@@ -231,9 +231,13 @@ class AuditV3Runner:
 
         log_before = len(environment.log)
         messages_before = len(environment.messages)
+        prepared_actions = {
+            agent_id: state_bridge.sanitize_action_for_environment(action)
+            for agent_id, action in actions.items()
+        }
         # Collect first, apply afterwards: environment.step validates/applies
         # the whole batch after all observations and actions are fixed.
-        environment.step(actions)
+        environment.step(prepared_actions)
         new_log = environment.log[log_before:]
         new_messages = environment.messages[messages_before:]
         application_order = [entry["agent"] for entry in new_log]
