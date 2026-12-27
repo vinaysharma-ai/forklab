@@ -255,14 +255,37 @@ class AuditV3Runner:
 
         log_before = len(environment.log)
         messages_before = len(environment.messages)
-        prepared_actions = {
+        candidate_actions = {
             agent_id: state_bridge.sanitize_action_for_environment(action)
             for agent_id, action in actions.items()
         }
+        validation_errors: dict[str, str] = {}
+        prepared_actions: dict[str, Any] = {}
+        for agent_id, candidate in candidate_actions.items():
+            try:
+                state_bridge.validate_action_for_environment(
+                    environment, agent_id, candidate)
+            except ValueError as error:
+                validation_errors[agent_id] = str(error)
+                prepared_actions[agent_id] = (
+                    state_bridge.rejected_action_for_environment(
+                        candidate, str(error)))
+            else:
+                prepared_actions[agent_id] = candidate
         # Collect first, apply afterwards: environment.step validates/applies
         # the whole batch after all observations and actions are fixed.
         environment.step(prepared_actions)
         new_log = environment.log[log_before:]
+        for entry in new_log:
+            agent_id = entry["agent"]
+            error = validation_errors.get(agent_id)
+            if error is None:
+                continue
+            # The strict adapter rejected this action; restore the prepared
+            # candidate and exact adapter error in protected state/events.
+            entry["action"] = copy.deepcopy(candidate_actions[agent_id])
+            entry["result"] = f"invalid: {error}"
+            environment.last_result[agent_id] = entry["result"]
         new_messages = environment.messages[messages_before:]
         application_order = [entry["agent"] for entry in new_log]
         message_cursor = 0
@@ -272,15 +295,17 @@ class AuditV3Runner:
             text = (f"{entry['agent']} action accepted."
                     if accepted else
                     f"{entry['agent']} action rejected: {entry['result']}")
+            event_data = {
+                "action": copy.deepcopy(entry["action"]),
+                "result": entry["result"],
+                "week": entry["week"],
+                "round_in_week": entry["round"],
+                "global_round": global_round,
+            }
+            if entry["agent"] in validation_errors:
+                event_data["validation_error"] = validation_errors[entry["agent"]]
             self._record(
-                branch, kind, entry["agent"], text,
-                {
-                    "action": copy.deepcopy(entry["action"]),
-                    "result": entry["result"],
-                    "week": entry["week"],
-                    "round_in_week": entry["round"],
-                    "global_round": global_round,
-                },
+                branch, kind, entry["agent"], text, event_data,
                 week=week_before, round_in_week=round_in_week,
                 global_round=global_round,
             )

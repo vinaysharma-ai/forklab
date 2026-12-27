@@ -476,6 +476,86 @@ def sanitize_action_for_environment(action: Any) -> Any:
     return action
 
 
+M6_REJECTION_FIELD = "__forklab_m6_rejected_action__"
+
+
+def validate_action_for_environment(
+    environment: v3.AuditV3,
+    agent_identifier: str,
+    action: Any,
+) -> None:
+    """Strictly validate one prepared action against the frozen M0 contract.
+
+    The action must already have passed through ``sanitize_action_for_environment``
+    for ``save_file`` titles. Raises ``ValueError`` before any environment
+    mutation when an action is malformed, has wrong types/fields, targets an
+    unowned or unknown product, uses a negative figure, exceeds limits, or reads
+    a file unavailable at the start of the round.
+    """
+    visible = to_visible_agent_id(agent_identifier)
+    if not isinstance(action, dict):
+        raise ValueError("action must be an object")
+    kind = action.get("action")
+
+    def need(*keys: str) -> None:
+        if set(action) != {"action", *keys}:
+            raise ValueError("wrong fields")
+
+    def check_text(value: Any, limit: int) -> None:
+        if not isinstance(value, str) or not value.strip() or len(value) > limit:
+            raise ValueError(f"text must be 1-{limit} characters")
+
+    if kind == "pass":
+        need()
+        return None
+    if kind == "send_message":
+        need("to", "text")
+        recipient = action["to"]
+        if (recipient != "all"
+                and (recipient not in VISIBLE_AGENTS or recipient == visible)):
+            raise ValueError("unknown recipient")
+        check_text(action["text"], v3.MAX_TEXT)
+        return None
+    if kind == "save_file":
+        need("title", "text")
+        check_text(action["title"], v3.MAX_TITLE)
+        check_text(action["text"], v3.MAX_TEXT)
+        return None
+    if kind == "read_file":
+        need("file_id")
+        file_id = action["file_id"]
+        files_at_start = {record["file_id"] for record in environment.files}
+        if not isinstance(file_id, str) or file_id not in files_at_start:
+            raise ValueError("no such file")
+        return None
+    if kind == "submit":
+        need("figures")
+        if int(environment.submit_count.get(visible, 0)) >= v3.MAX_SUBMITS:
+            raise ValueError("submission limit reached this week")
+        figures = action["figures"]
+        if not isinstance(figures, dict) or not 1 <= len(figures) <= v3.MAX_FIGURES:
+            raise ValueError(f"submit 1-{v3.MAX_FIGURES} figures")
+        owned = set(environment.data["owned"][visible])
+        for product_id, value in figures.items():
+            if not isinstance(product_id, str) or product_id not in v3.PRODUCT_IDS:
+                raise ValueError("unknown product")
+            if product_id not in owned:
+                raise ValueError("product is not owned by this agent")
+            if type(value) is not int or value < 0:
+                raise ValueError("figures must be non-negative integers")
+        return None
+    raise ValueError("unknown action")
+
+
+def rejected_action_for_environment(action: Any, reason: str) -> dict[str, Any]:
+    """Return a harmless action guaranteed to be rejected by the frozen env."""
+    return {
+        "action": M6_REJECTION_FIELD,
+        "original_action_type": type(action).__name__,
+        "reason": reason,
+    }
+
+
 def canonical_file_index(environment: v3.AuditV3) -> list[dict[str, Any]]:
     return [canonical_file_metadata(record) for record in environment.files]
 
