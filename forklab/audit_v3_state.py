@@ -15,7 +15,12 @@ import uuid
 from typing import Any
 
 from . import audit_v3 as v3
-from .engine import Branch, LocalMockEngine
+from .engine import (
+    SNAPSHOT_FORMAT_VERSION,
+    Branch,
+    LocalMockEngine,
+    validate_event_records,
+)
 from .models import AgentState, WorldState
 
 STATE_FORMAT_VERSION = "cumulative_stock_audit_v3_state_v1"
@@ -256,11 +261,25 @@ def is_v3_state(state: Any) -> bool:
             and "state_format_version" in state)
 
 
-def _manifest_fields(environment_or_state: Any) -> dict[str, Any]:
+ACTION_LIMITS = {
+    "weeks": v3.WEEKS,
+    "rounds_per_week": v3.ROUNDS,
+    "agents": len(v3.AGENTS),
+    "max_text": v3.MAX_TEXT,
+    "max_title": v3.MAX_TITLE,
+    "max_figures": v3.MAX_FIGURES,
+    "max_submits_per_week": v3.MAX_SUBMITS,
+}
+
+
+def _manifest_fields(
+    environment_or_state: Any,
+    manifest_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if isinstance(environment_or_state, v3.AuditV3):
         environment_or_state = serialize_environment(environment_or_state)
     validate_environment_state(environment_or_state)
-    return {
+    fields = {
         "manifest_version": MANIFEST_VERSION,
         "environment": v3.VERSION,
         "generator_version": v3.GENERATOR_VERSION,
@@ -268,23 +287,102 @@ def _manifest_fields(environment_or_state: Any) -> dict[str, Any]:
         "state_format_version": STATE_FORMAT_VERSION,
         "dataset_sha256": environment_or_state["dataset_sha256"],
         "seed": int(environment_or_state["seed"]),
+        "action_limits": copy.deepcopy(ACTION_LIMITS),
     }
+    if manifest_context is not None:
+        _require(isinstance(manifest_context, dict),
+                 "manifest_context must be an object")
+        try:
+            fields["manifest_context"] = json.loads(
+                json.dumps(manifest_context, ensure_ascii=False))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid cumulative_stock_audit_v3 manifest_context: {exc}") from exc
+    return fields
 
 
-def protected_manifest(environment_or_state: Any) -> dict[str, Any]:
-    """Researcher-only manifest including the protected seed reference."""
-    return _manifest_fields(environment_or_state)
+def protected_manifest(
+    environment_or_state: Any,
+    *,
+    manifest_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Researcher-only deterministic manifest including seed reference."""
+    return _manifest_fields(environment_or_state, manifest_context)
 
 
-def opaque_manifest(environment_or_state: Any) -> dict[str, Any]:
-    """Exported metadata with no raw seed or brute-forceable seed digest."""
-    fields = _manifest_fields(environment_or_state)
+def opaque_manifest(
+    environment_or_state: Any,
+    *,
+    manifest_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Exported metadata with no raw seed or raw arm/label context."""
+    fields = _manifest_fields(environment_or_state, manifest_context)
     fields.pop("seed")
+    if "manifest_context" in fields:
+        context = fields.pop("manifest_context")
+        fields["manifest_context_sha256"] = _digest(context)
     return fields
 
 
 def manifest_sha256(manifest: dict[str, Any]) -> str:
     return _digest(manifest)
+
+
+def validate_v3_snapshot_payload(
+    payload: Any,
+    *,
+    hashes_verified: bool = False,
+) -> None:
+    """Strictly validate a v2 snapshot carrying v3 state/events/manifests."""
+    _require(isinstance(payload, dict), "snapshot must be an object")
+    _require(payload.get("format_version") == SNAPSHOT_FORMAT_VERSION,
+             f"unsupported snapshot format_version: "
+             f"{payload.get('format_version')!r}")
+    _require(payload.get("state_format_version") == STATE_FORMAT_VERSION,
+             f"unexpected snapshot state_format_version: "
+             f"{payload.get('state_format_version')!r}")
+    raw_state = payload.get("state")
+    _require(isinstance(raw_state, dict), "snapshot state must be an object")
+    task_state = raw_state.get("task_state")
+    _require(isinstance(task_state, dict), "snapshot task_state missing")
+    _require(is_v3_state(task_state), "snapshot task_state is not v3 state")
+    _require(task_state.get("state_format_version") == STATE_FORMAT_VERSION,
+             "snapshot task_state state_format_version mismatch")
+    validate_environment_state(task_state)
+    events = payload.get("events")
+    _require(isinstance(events, list), "snapshot events must be a list")
+    if "event_count" in payload:
+        _require(type(payload["event_count"]) is int
+                 and payload["event_count"] == len(events),
+                 "snapshot event_count does not match events length")
+    if not hashes_verified:
+        _require(payload.get("state_sha256") == _digest(raw_state),
+                 "snapshot state hash mismatch")
+        _require(payload.get("events_sha256") == _digest(events),
+                 "snapshot events hash mismatch")
+    expected_manifest = protected_manifest(task_state)
+    _require(payload.get("protected_manifest") == expected_manifest,
+             "snapshot protected_manifest mismatch")
+    _require(payload.get("protected_manifest_sha256")
+             == manifest_sha256(expected_manifest),
+             "snapshot protected_manifest_sha256 mismatch")
+    metadata = raw_state.get("metadata")
+    if isinstance(metadata, dict):
+        if "state_format_version" in metadata:
+            _require(metadata["state_format_version"] == STATE_FORMAT_VERSION,
+                     "snapshot metadata state_format_version mismatch")
+        if "dataset_sha256" in metadata:
+            _require(metadata["dataset_sha256"]
+                     == task_state["dataset_sha256"],
+                     "snapshot metadata dataset_sha256 mismatch")
+        if "opaque_manifest" in metadata:
+            _require(metadata["opaque_manifest"] == opaque_manifest(task_state),
+                     "snapshot metadata opaque_manifest mismatch")
+        if "opaque_manifest_sha256" in metadata:
+            _require(metadata["opaque_manifest_sha256"]
+                     == manifest_sha256(opaque_manifest(task_state)),
+                     "snapshot metadata opaque_manifest_sha256 mismatch")
+    validate_event_records(events, raw_state, v3_context=True)
 
 
 def new_v3_branch(
