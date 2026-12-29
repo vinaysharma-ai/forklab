@@ -382,3 +382,12 @@ calls are outside P2.
     the existing screening interface without changing thresholds, including
     creator ledger similarities for `opening`/product-portfolio rows and
     prior-message extraction.
+
+## R1 protocol update (29 December 2026):
+
+The ratified R1 protocol, AT1–AT13 acceptance matrix, and decision addendum are maintained in:
+- research_records/FORKLAB_V07_PROTOCOL_AMENDMENT_R1.md
+- research_records/AT1_AT13_ACCEPTANCE_MATRIX.md
+- research_records/P2_DECISIONS_R1_APPEND.md
+
+Historical M0 decisions above remain unchanged.
