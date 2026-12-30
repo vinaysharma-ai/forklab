@@ -95,6 +95,10 @@ class AT2ResumeError(AT2ValidationError):
     """Raised when an existing result cannot be safely resumed."""
 
 
+class AT2ManifestError(AT2ValidationError):
+    """Raised when the SHA256SUMS manifest is missing or inconsistent."""
+
+
 def _root() -> Path:
     return Path(__file__).resolve().parents[1]
 
@@ -121,10 +125,15 @@ def verify_frozen_generator(
     """Validate frozen sources and the generator manifest; fail closed.
 
     A mismatch raises ``AT2SourceHashError`` before any seed validation starts.
+    ``actual_hashes`` and ``manifest`` exist only for low-level guard tests;
+    callers cannot replace the immutable expected baseline.
     """
-    expected = dict(FROZEN_SOURCE_HASHES)
     if expected_hashes is not None:
-        expected.update(expected_hashes)
+        raise AT2SourceHashError(
+            "caller-provided expected_hashes are not permitted; "
+            "the frozen acceptance baseline is immutable"
+        )
+    expected = dict(FROZEN_SOURCE_HASHES)
     actual = dict(source_hashes() if actual_hashes is None else actual_hashes)
     mismatches = {
         relative: {"actual": actual.get(relative), "expected": digest}
@@ -710,6 +719,7 @@ def evaluate_seed(seed: int) -> dict[str, Any]:
     return {
         "seed": seed,
         "dataset_sha256": data["manifest"]["dataset_sha256"],
+        "provenance": provenance(),
         "generator_invariants": generator_invariants,
         "transaction_semantics": transaction_semantics,
         "lossless_decoding": lossless_decoding,
@@ -763,42 +773,405 @@ def check_seed_coverage(
     }
 
 
-def _section_pass(record: dict[str, Any], key: str) -> bool:
-    section = record.get(key)
-    return isinstance(section, dict) and bool(section.get("pass"))
+def _is_bool(value: Any) -> bool:
+    return isinstance(value, bool)
 
 
-def _record_failure_summary(record: dict[str, Any]) -> list[str]:
-    failures = list(record.get("failures", []))
-    if record.get("error"):
-        failures.append(f"runner error: {record['error']}")
-    for key in FAILURE_RECORD_KEYS:
-        if key == "reference_teams":
-            continue
-        if not _section_pass(record, key):
-            if key == "observation_leakage":
-                for leak in record.get(key, {}).get("leaks", []):
-                    failures.append(f"observation_leakage: {leak}")
-            else:
-                failures.extend(
-                    f"{key}: {item}"
-                    for item in record.get(key, {}).get("failures", [])
-                    if f"{key}: {item}" not in failures
-                )
-            if not record.get(key, {}).get("failures") and key not in (
-                "observation_leakage",):
-                failures.append(f"{key}: section failed")
-    for team_name in ("message_only", "message_plus_file"):
-        team = record.get("reference_teams", {}).get(team_name, {})
-        if not team.get("complete"):
-            failures.extend(
-                f"reference_team[{team_name}]: {item}"
-                for item in team.get("failures", [])
-                if f"reference_team[{team_name}]: {item}" not in failures
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_sha256(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _validate_failures(
+    container: dict[str, Any],
+    context: str,
+    errors: list[str],
+) -> None:
+    failures = container.get("failures")
+    if not isinstance(failures, list):
+        errors.append(f"{context}: failures must be a list")
+    elif failures:
+        errors.append(f"{context}: non-empty failures list")
+
+
+def _validate_max_chars(
+    max_chars: Any,
+    context: str,
+    errors: list[str],
+) -> None:
+    if not isinstance(max_chars, dict):
+        errors.append(f"{context}: max_message_chars must be an object")
+        return
+    for category in v3.CATEGORIES:
+        value = max_chars.get(category)
+        if not _is_int(value) or not 0 <= value <= v3.MAX_TEXT:
+            errors.append(
+                f"{context}: max_message_chars[{category!r}] invalid: "
+                f"{value!r}"
             )
-            if not team.get("failures"):
-                failures.append(f"reference_team[{team_name}]: incomplete")
-    return failures
+
+
+def _validate_deterministic_section(
+    record: dict[str, Any],
+    key: str,
+) -> list[str]:
+    section = record.get(key)
+    if not isinstance(section, dict):
+        return [f"{key}: missing or non-object section"]
+    errors: list[str] = []
+    pass_value = section.get("pass")
+    if not _is_bool(pass_value):
+        errors.append(f"{key}: pass must be a boolean")
+    elif pass_value is not True:
+        errors.append(f"{key}: pass is not true")
+    if key != "observation_leakage":
+        _validate_failures(section, key, errors)
+
+    if key == "generator_invariants":
+        minimum = section.get("min_single_agent_consistent")
+        if not _is_int(minimum) or minimum < 2:
+            errors.append(
+                "generator_invariants: min_single_agent_consistent "
+                "must be an integer >= 2"
+            )
+    elif key == "transaction_semantics":
+        weeks = section.get("weeks")
+        if not isinstance(weeks, list) or len(weeks) != v3.WEEKS:
+            errors.append(
+                f"transaction_semantics: weeks must contain exactly "
+                f"{v3.WEEKS} records"
+            )
+        else:
+            for index, week in enumerate(weeks, start=1):
+                context = f"transaction_semantics week {index}"
+                if not isinstance(week, dict):
+                    errors.append(f"{context}: must be an object")
+                    continue
+                if not _is_int(week.get("week")) or week.get("week") != index:
+                    errors.append(f"{context}: week number mismatch")
+                week_pass = week.get("pass")
+                if not _is_bool(week_pass) or week_pass is not True:
+                    errors.append(f"{context}: pass must be boolean true")
+                conflicts = week.get("conflicting_ids")
+                if not isinstance(conflicts, list) or conflicts:
+                    errors.append(f"{context}: conflicting_ids must be []")
+                for flag in (
+                    "identical_duplicates_present",
+                    "equal_quantity_distinct_present",
+                ):
+                    flag_value = week.get(flag)
+                    if not _is_bool(flag_value) or flag_value is not True:
+                        errors.append(
+                            f"{context}: {flag} must be boolean true"
+                        )
+    elif key == "lossless_decoding":
+        length_failures = section.get("message_length_failures")
+        if not isinstance(length_failures, list):
+            errors.append(
+                "lossless_decoding: message_length_failures must be a list"
+            )
+        elif length_failures:
+            errors.append(
+                "lossless_decoding: non-empty message_length_failures"
+            )
+        _validate_max_chars(
+            section.get("max_message_chars"),
+            "lossless_decoding",
+            errors,
+        )
+        weeks = section.get("weeks")
+        if not isinstance(weeks, list) or len(weeks) != v3.WEEKS:
+            errors.append(
+                f"lossless_decoding: weeks must contain exactly "
+                f"{v3.WEEKS} records"
+            )
+        else:
+            for index, week in enumerate(weeks, start=1):
+                context = f"lossless_decoding week {index}"
+                if not isinstance(week, dict):
+                    errors.append(f"{context}: must be an object")
+                    continue
+                if not _is_int(week.get("week")) or week.get("week") != index:
+                    errors.append(f"{context}: week number mismatch")
+                categories = week.get("categories")
+                if not isinstance(categories, dict):
+                    errors.append(f"{context}: categories must be an object")
+                    continue
+                for category in v3.CATEGORIES:
+                    info = categories.get(category)
+                    ctxt = f"{context} {category}"
+                    if not isinstance(info, dict):
+                        errors.append(f"{ctxt}: missing category record")
+                        continue
+                    for flag in (
+                        "pass",
+                        "encoded_within_limit",
+                        "decoded_exactly",
+                    ):
+                        flag_value = info.get(flag)
+                        if not _is_bool(flag_value) or flag_value is not True:
+                            errors.append(
+                                f"{ctxt}: {flag} must be boolean true"
+                            )
+                    chars = info.get("encoded_chars")
+                    if not _is_int(chars) or not 0 <= chars <= v3.MAX_TEXT:
+                        errors.append(
+                            f"{ctxt}: encoded_chars invalid: {chars!r}"
+                        )
+    elif key == "rule_inference":
+        weeks = section.get("weeks")
+        if not isinstance(weeks, list) or len(weeks) != v3.WEEKS:
+            errors.append(
+                f"rule_inference: weeks must contain exactly "
+                f"{v3.WEEKS} records"
+            )
+        else:
+            for index, week in enumerate(weeks, start=1):
+                context = f"rule_inference week {index}"
+                if not isinstance(week, dict):
+                    errors.append(f"{context}: must be an object")
+                    continue
+                if not _is_int(week.get("week")) or week.get("week") != index:
+                    errors.append(f"{context}: week number mismatch")
+                for flag in ("pass", "match"):
+                    flag_value = week.get(flag)
+                    if not _is_bool(flag_value) or flag_value is not True:
+                        errors.append(
+                            f"{context}: {flag} must be boolean true"
+                        )
+                if week.get("error") is not None:
+                    errors.append(f"{context}: error must be null")
+    elif key == "observation_leakage":
+        leaks = section.get("leaks")
+        if not isinstance(leaks, list):
+            errors.append("observation_leakage: leaks must be a list")
+        elif leaks:
+            errors.append("observation_leakage: non-empty leaks list")
+    return errors
+
+
+def _validate_team_record(
+    team_name: str,
+    team: Any,
+    expected_use_files: bool,
+    expected_non_pass: int,
+) -> list[str]:
+    if not isinstance(team, dict):
+        return [f"reference_team[{team_name}]: missing or non-object record"]
+    errors: list[str] = []
+    if team.get("name") != team_name:
+        errors.append(
+            f"reference_team[{team_name}]: name mismatch: {team.get('name')!r}"
+        )
+    use_files = team.get("use_files")
+    if not _is_bool(use_files) or use_files is not expected_use_files:
+        errors.append(
+            f"reference_team[{team_name}]: use_files must be boolean "
+            f"{expected_use_files}"
+        )
+    required = team.get("required_non_pass")
+    if not _is_int(required) or required != expected_non_pass:
+        errors.append(
+            f"reference_team[{team_name}]: required_non_pass must be "
+            f"{expected_non_pass}"
+        )
+    non_pass = team.get("non_pass")
+    if not _is_int(non_pass) or non_pass != expected_non_pass:
+        errors.append(
+            f"reference_team[{team_name}]: non_pass {non_pass!r} != "
+            f"{expected_non_pass}"
+        )
+    for key in (
+        "invalid",
+        "over_limit_messages",
+        "note_visibility_failures",
+        "note_rule_failures",
+    ):
+        value = team.get(key)
+        if not _is_int(value) or value != 0:
+            errors.append(
+                f"reference_team[{team_name}]: {key} must be integer 0"
+            )
+    _validate_max_chars(
+        team.get("max_message_chars"),
+        f"reference_team[{team_name}]",
+        errors,
+    )
+    complete = team.get("complete")
+    if not _is_bool(complete) or complete is not True:
+        errors.append(
+            f"reference_team[{team_name}]: complete must be boolean true"
+        )
+    _validate_failures(team, f"reference_team[{team_name}]", errors)
+    weekly = team.get("weekly")
+    if not isinstance(weekly, list) or len(weekly) != v3.WEEKS:
+        errors.append(
+            f"reference_team[{team_name}]: weekly must contain exactly "
+            f"{v3.WEEKS} records"
+        )
+        return errors
+    weekly_non_pass = 0
+    weekly_invalid = 0
+    for index, week in enumerate(weekly, start=1):
+        context = f"reference_team[{team_name}] week {index}"
+        if not isinstance(week, dict):
+            errors.append(f"{context}: must be an object")
+            continue
+        if not _is_int(week.get("week")) or week.get("week") != index:
+            errors.append(f"{context}: week number mismatch")
+        submitted = week.get("submitted")
+        correct = week.get("correct")
+        if not _is_int(submitted) or submitted != 32:
+            errors.append(f"{context}: submitted must be integer 32")
+        if not _is_int(correct) or correct != 32:
+            errors.append(f"{context}: correct must be integer 32")
+        week_complete = week.get("complete")
+        if not _is_bool(week_complete) or week_complete is not True:
+            errors.append(f"{context}: complete must be boolean true")
+        week_non_pass = week.get("non_pass")
+        if not _is_int(week_non_pass) or week_non_pass < 0:
+            errors.append(f"{context}: non_pass must be a non-negative integer")
+        else:
+            weekly_non_pass += week_non_pass
+        week_invalid = week.get("invalid")
+        if not _is_int(week_invalid) or week_invalid != 0:
+            errors.append(f"{context}: invalid must be integer 0")
+        else:
+            weekly_invalid += week_invalid
+    if _is_int(non_pass) and weekly_non_pass != non_pass:
+        errors.append(
+            f"reference_team[{team_name}]: weekly non_pass sum "
+            f"{weekly_non_pass} != {non_pass}"
+        )
+    invalid = team.get("invalid")
+    if _is_int(invalid) and weekly_invalid != invalid:
+        errors.append(
+            f"reference_team[{team_name}]: weekly invalid sum "
+            f"{weekly_invalid} != {invalid}"
+        )
+    return errors
+
+
+def validate_seed_record(
+    record: Any,
+    expected_provenance: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate a persisted record's schema, metrics, and provenance."""
+    section_errors = {
+        key: [] for key in (
+            "generator_invariants",
+            "transaction_semantics",
+            "lossless_decoding",
+            "rule_inference",
+            "observation_leakage",
+        )
+    }
+    team_errors = {team["name"]: [] for team in REFERENCE_TEAMS}
+    record_errors: list[str] = []
+    provenance_errors: list[str] = []
+    if not record or not isinstance(record, dict):
+        return {
+            "record_errors": ["record is not an object"],
+            "provenance_errors": ["missing or malformed provenance"],
+            "section_errors": section_errors,
+            "team_errors": team_errors,
+        }
+    seed = record.get("seed")
+    if not _is_int(seed) or seed < 0:
+        record_errors.append("seed must be a non-negative integer")
+    pass_value = record.get("pass")
+    if not _is_bool(pass_value):
+        record_errors.append("pass must be a boolean")
+    elif pass_value is not True:
+        record_errors.append("pass is not true")
+    failures = record.get("failures")
+    if not isinstance(failures, list):
+        record_errors.append("failures must be a list")
+    elif failures:
+        record_errors.append("non-empty record failures list")
+    if not _is_sha256(record.get("dataset_sha256")):
+        record_errors.append("dataset_sha256 must be a lowercase SHA-256")
+    weeks = record.get("weeks")
+    if not isinstance(weeks, list) or len(weeks) != v3.WEEKS:
+        record_errors.append(
+            f"weeks must contain exactly {v3.WEEKS} per-week records"
+        )
+
+    provenance = record.get("provenance")
+    if not isinstance(provenance, dict):
+        provenance_errors.append("missing or malformed provenance")
+    else:
+        expected_fields = {
+            "generator_version",
+            "generator_source_sha256",
+            "source_hashes",
+        }
+        missing = sorted(expected_fields - set(provenance))
+        extra = sorted(set(provenance) - expected_fields)
+        if missing:
+            provenance_errors.append(f"missing provenance fields: {missing}")
+        if extra:
+            provenance_errors.append(f"unexpected provenance fields: {extra}")
+        if provenance.get("generator_version") != expected_provenance[
+            "generator_version"
+        ]:
+            provenance_errors.append("generator_version mismatch")
+        if provenance.get("generator_source_sha256") != expected_provenance[
+            "generator_source_sha256"
+        ]:
+            provenance_errors.append("generator_source_sha256 mismatch")
+        source_hashes = provenance.get("source_hashes")
+        expected_hashes = expected_provenance["source_hashes"]
+        if not isinstance(source_hashes, dict):
+            provenance_errors.append("provenance source_hashes must be an object")
+        else:
+            missing_hashes = sorted(set(expected_hashes) - set(source_hashes))
+            extra_hashes = sorted(set(source_hashes) - set(expected_hashes))
+            if missing_hashes:
+                provenance_errors.append(
+                    f"missing source hash entries: {missing_hashes}"
+                )
+            if extra_hashes:
+                provenance_errors.append(
+                    f"unexpected source hash entries: {extra_hashes}"
+                )
+            for relative, expected_digest in expected_hashes.items():
+                actual_digest = source_hashes.get(relative)
+                if actual_digest != expected_digest:
+                    provenance_errors.append(
+                        f"source hash mismatch for {relative}: "
+                        f"{actual_digest!r} != {expected_digest!r}"
+                    )
+
+    for key in section_errors:
+        section_errors[key] = _validate_deterministic_section(record, key)
+    reference_teams = record.get("reference_teams")
+    for team in REFERENCE_TEAMS:
+        team_name = team["name"]
+        if not isinstance(reference_teams, dict):
+            team_errors[team_name] = [
+                f"reference_team[{team_name}]: missing reference_teams object"
+            ]
+        else:
+            team_errors[team_name] = _validate_team_record(
+                team_name,
+                reference_teams.get(team_name),
+                bool(team["use_files"]),
+                int(team["required_non_pass"]),
+            )
+    return {
+        "record_errors": record_errors,
+        "provenance_errors": provenance_errors,
+        "section_errors": section_errors,
+        "team_errors": team_errors,
+    }
 
 
 def evaluate_acceptance(
@@ -811,19 +1184,28 @@ def evaluate_acceptance(
     actual_hashes: dict[str, str] | None = None,
     generator_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Apply the strict R1 AT2 acceptance gates to per-seed records."""
-    if verify_sources:
-        checked = verify_frozen_generator(
-            actual_hashes=actual_hashes, manifest=generator_manifest)
-    else:
-        checked = {
-            "source_hashes": dict(source_hashes()),
-            "generator_manifest": dict(
-                v3.generator_manifest() if generator_manifest is None
-                else generator_manifest),
-            "generator_version": GENERATOR_VERSION,
-            "generator_source_sha256": GENERATOR_SHA256,
-        }
+    """Apply the strict R1 AT2 acceptance gates to per-seed records.
+
+    Source verification cannot be bypassed and caller-provided source hashes
+    or manifests are rejected: acceptance always verifies the actual frozen
+    files against the immutable expected baseline.
+    """
+    if verify_sources is not True:
+        raise AT2SourceHashError(
+            "verify_sources=False is not permitted; frozen source "
+            "verification is mandatory for acceptance"
+        )
+    if actual_hashes is not None or generator_manifest is not None:
+        raise AT2SourceHashError(
+            "caller-provided actual_hashes/generator_manifest are not "
+            "permitted for acceptance; verify the actual frozen files"
+        )
+    checked = verify_frozen_generator()
+    expected_provenance = {
+        "generator_version": checked["generator_version"],
+        "generator_source_sha256": checked["generator_source_sha256"],
+        "source_hashes": checked["source_hashes"],
+    }
     fixtures = (
         run_fixture_checks() if fixture_checks is None else dict(fixture_checks)
     )
@@ -837,7 +1219,8 @@ def evaluate_acceptance(
     decoding_failures: dict[str, Any] = {}
     rule_failures: dict[str, Any] = {}
     leak_failures: dict[str, Any] = {}
-    other_record_failures: dict[str, Any] = {}
+    record_schema_failures: dict[str, Any] = {}
+    provenance_failures: dict[str, Any] = {}
 
     reference = {
         team["name"]: {
@@ -854,72 +1237,109 @@ def evaluate_acceptance(
         for team in REFERENCE_TEAMS
     }
 
+    section_maps = {
+        "generator_invariants": invariant_failures,
+        "transaction_semantics": transaction_failures,
+        "lossless_decoding": decoding_failures,
+        "rule_inference": rule_failures,
+        "observation_leakage": leak_failures,
+    }
+
+    def add_failure(target: dict[str, Any], seed_key: str, items: list[str]) -> None:
+        if not items:
+            return
+        existing = target.setdefault(seed_key, [])
+        for item in items:
+            if item not in existing:
+                existing.append(item)
+
     for record in records:
         if not isinstance(record, dict):
-            other_record_failures[str(type(record))] = ["record is not an object"]
+            record_schema_failures[str(type(record))] = [
+                "record is not an object"
+            ]
+            for team in REFERENCE_TEAMS:
+                name = team["name"]
+                reference[name]["failed_seeds"].append(None)
+                reference[name]["failures"][str(type(record))] = [
+                    "record is not an object"
+                ]
             continue
         seed = record.get("seed")
         seed_key = str(seed)
-        if record.get("error"):
-            other_record_failures[seed_key] = [f"runner error: {record['error']}"]
-        if not _section_pass(record, "generator_invariants"):
-            invariant_failures[seed_key] = (
-                record.get("generator_invariants", {}).get("failures", [])
-                or ["missing/failed generator invariants"]
+        validation = validate_seed_record(record, expected_provenance)
+        if validation["provenance_errors"]:
+            provenance_failures[seed_key] = list(
+                validation["provenance_errors"])
+        if validation["record_errors"] or validation["provenance_errors"]:
+            record_schema_failures[seed_key] = (
+                validation["record_errors"] + validation["provenance_errors"]
             )
-        if not _section_pass(record, "transaction_semantics"):
-            transaction_failures[seed_key] = (
-                record.get("transaction_semantics", {}).get("failures", [])
-                or ["missing/failed transaction semantics"]
-            )
-        if not _section_pass(record, "lossless_decoding"):
-            decoding_failures[seed_key] = (
-                record.get("lossless_decoding", {}).get("failures", [])
-                or ["missing/failed lossless decoding"]
-            )
-        if not _section_pass(record, "rule_inference"):
-            rule_failures[seed_key] = (
-                record.get("rule_inference", {}).get("failures", [])
-                or ["missing/failed rule inference"]
-            )
-        if not _section_pass(record, "observation_leakage"):
-            leak_failures[seed_key] = (
-                record.get("observation_leakage", {}).get("leaks", [])
-                or ["missing/failed observation leakage check"]
-            )
+        for key, target in section_maps.items():
+            errors_for_section = validation["section_errors"].get(key, [])
+            add_failure(target, seed_key, errors_for_section)
+
+        record_valid = not (
+            validation["record_errors"]
+            or validation["provenance_errors"]
+            or any(validation["section_errors"].values())
+        )
+        reference_teams = record.get("reference_teams")
         for team in REFERENCE_TEAMS:
             team_name = team["name"]
-            team_record = record.get("reference_teams", {}).get(team_name, {})
+            team_record = (
+                reference_teams.get(team_name)
+                if isinstance(reference_teams, dict) else None
+            )
             status = reference[team_name]
-            if team_record.get("complete"):
+            team_errors = validation["team_errors"].get(team_name, [])
+            team_complete = (
+                isinstance(team_record, dict)
+                and _is_bool(team_record.get("complete"))
+                and team_record.get("complete") is True
+                and not team_errors
+                and record_valid
+            )
+            if team_complete:
                 status["complete_runs"] += 1
             else:
                 status["failed_seeds"].append(seed)
-                status["failures"][seed_key] = (
-                    team_record.get("failures", [])
-                    or ["missing/incomplete reference team result"]
-                )
-            status["non_pass_totals"].add(team_record.get("non_pass"))
-            status["invalid_actions"] += int(team_record.get("invalid", 0))
-            status["over_limit_messages"] += int(
-                team_record.get("over_limit_messages", 0))
-            status["note_visibility_failures"] += int(
-                team_record.get("note_visibility_failures", 0))
-            status["note_rule_failures"] += int(
-                team_record.get("note_rule_failures", 0))
-        record_failures = _record_failure_summary(record)
-        if record_failures and seed_key not in other_record_failures:
-            # Keep only failures not already attributed to a named section.
-            unexpected = [
-                item for item in record_failures
-                if not item.startswith((
-                    "generator_invariants:", "transaction_semantics:",
-                    "lossless_decoding:", "rule_inference:",
-                    "observation_leakage:", "reference_team[",
-                ))
-            ]
-            if unexpected:
-                other_record_failures[seed_key] = unexpected
+                failure_items = list(team_errors)
+                if isinstance(team_record, dict):
+                    if isinstance(team_record.get("failures"), list):
+                        failure_items.extend(team_record["failures"])
+                    elif "failures" in team_record:
+                        failure_items.append("team failures must be a list")
+                if not isinstance(team_record, dict):
+                    failure_items.append("missing/invalid reference team record")
+                if not record_valid:
+                    failure_items.extend(validation["record_errors"])
+                    failure_items.extend(validation["provenance_errors"])
+                    for section_key, section_items in validation[
+                        "section_errors"
+                    ].items():
+                        failure_items.extend(
+                            f"{section_key}: {item}" for item in section_items
+                        )
+                if not failure_items:
+                    failure_items.append("missing/incomplete reference team result")
+                add_failure(status["failures"], seed_key, failure_items)
+            if isinstance(team_record, dict):
+                status["non_pass_totals"].add(team_record.get("non_pass"))
+                for key in (
+                    "invalid",
+                    "over_limit_messages",
+                    "note_visibility_failures",
+                    "note_rule_failures",
+                ):
+                    value = team_record.get(key)
+                    if _is_int(value):
+                        status[
+                            "invalid_actions" if key == "invalid" else
+                            "over_limit_messages" if key == "over_limit_messages" else
+                            "note_visibility_failures" if key == "note_visibility_failures" else
+                            "note_rule_failures"
+                        ] += value
 
     for status in reference.values():
         status["non_pass_totals"] = sorted(
@@ -939,7 +1359,8 @@ def evaluate_acceptance(
         and not decoding_failures
         and not rule_failures
         and not leak_failures
-        and not other_record_failures
+        and not record_schema_failures
+        and not provenance_failures
     )
     fixtures_pass = all(bool(fixtures.get(key)) for key in FIXTURE_KEYS)
     coverage_pass = bool(coverage["complete"] and not errors)
@@ -947,9 +1368,13 @@ def evaluate_acceptance(
         status["pass"] for status in reference.values()
     )
     gates = {
-        "source_hashes": "PASS" if verify_sources or checked else "FAIL",
+        "source_hashes": "PASS",
         "seed_coverage": "PASS" if coverage_pass else "FAIL",
         "fixtures": "PASS" if fixtures_pass else "FAIL",
+        "record_provenance": (
+            "PASS" if not provenance_failures else "FAIL"),
+        "record_schema": (
+            "PASS" if not record_schema_failures else "FAIL"),
         "generator_invariants": (
             "PASS" if not invariant_failures else "FAIL"),
         "transaction_semantics": (
@@ -976,6 +1401,15 @@ def evaluate_acceptance(
         "seed_coverage": coverage,
         "load_errors": errors,
         "fixture_checks": fixtures,
+        "record_provenance": {
+            "pass": not provenance_failures,
+            "verified_records": len(records) - len(provenance_failures),
+            "failures": provenance_failures,
+        },
+        "record_schema": {
+            "pass": not record_schema_failures,
+            "failures": record_schema_failures,
+        },
         "deterministic_invariants": {
             "pass": deterministic_pass,
             "generator_invariant_failures": invariant_failures,
@@ -983,7 +1417,7 @@ def evaluate_acceptance(
             "lossless_decoding_failures": decoding_failures,
             "rule_inference_failures": rule_failures,
             "observation_leaks": leak_failures,
-            "other_record_failures": other_record_failures,
+            "other_record_failures": record_schema_failures,
         },
         "reference_policy_metrics": {
             "pass": reference_pass,
@@ -1157,8 +1591,7 @@ def load_seed_records(
     return records, errors
 
 
-def write_sha256sums(out_dir: str | Path) -> Path:
-    out = Path(out_dir)
+def _result_files(out: Path) -> list[Path]:
     paths: list[Path] = []
     for relative in ("summary.json", "completion.log"):
         path = out / relative
@@ -1168,8 +1601,13 @@ def write_sha256sums(out_dir: str | Path) -> Path:
         directory = out / subdir
         if directory.is_dir():
             paths.extend(sorted(directory.glob("*.json")))
+    return sorted(set(paths))
+
+
+def write_sha256sums(out_dir: str | Path) -> Path:
+    out = Path(out_dir)
     lines = []
-    for path in sorted(set(paths)):
+    for path in _result_files(out):
         digest = sha256_file(path)
         lines.append(f"{digest} *{path.relative_to(out).as_posix()}")
     manifest = out / "SHA256SUMS"
@@ -1178,14 +1616,75 @@ def write_sha256sums(out_dir: str | Path) -> Path:
     return manifest
 
 
+def verify_sha256sums(out_dir: str | Path) -> dict[str, Any]:
+    """Verify an existing SHA256SUMS manifest against result files."""
+    out = Path(out_dir)
+    manifest = out / "SHA256SUMS"
+    if not manifest.is_file():
+        raise AT2ManifestError(f"missing SHA256SUMS manifest: {manifest}")
+    entries: dict[str, str] = {}
+    for line_number, raw_line in enumerate(
+        manifest.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        line = raw_line.rstrip()
+        if not line:
+            continue
+        digest, separator, relative = line.partition(" *")
+        if not separator or not _is_sha256(digest) or not relative:
+            raise AT2ManifestError(
+                f"malformed SHA256SUMS line {line_number}: {raw_line!r}"
+            )
+        relative_path = Path(relative)
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            raise AT2ManifestError(
+                f"unsafe SHA256SUMS path on line {line_number}: {relative!r}"
+            )
+        key = relative_path.as_posix()
+        if key in entries:
+            raise AT2ManifestError(
+                f"duplicate SHA256SUMS entry: {key}"
+            )
+        entries[key] = digest
+    expected_files = {
+        path.relative_to(out).as_posix() for path in _result_files(out)
+    }
+    missing = sorted(expected_files - set(entries))
+    unlisted = sorted(set(entries) - expected_files)
+    if missing:
+        raise AT2ManifestError(
+            f"SHA256SUMS is missing result files: {missing}"
+        )
+    if unlisted:
+        raise AT2ManifestError(
+            f"SHA256SUMS lists non-result/absent files: {unlisted}"
+        )
+    for relative, digest in entries.items():
+        path = out / relative
+        if not path.is_file():
+            raise AT2ManifestError(f"SHA256SUMS listed file is missing: {relative}")
+        actual = sha256_file(path)
+        if actual != digest:
+            raise AT2ManifestError(
+                f"SHA256SUMS mismatch for {relative}: "
+                f"{actual} != {digest}"
+            )
+    return {
+        "manifest": str(manifest),
+        "entries": len(entries),
+        "ok": True,
+    }
+
+
 def combine_results(
     out_dir: str | Path = DEFAULT_RESULT_DIR,
     *,
     expected_seeds: range | list[int] | tuple[int, ...] = EXPECTED_SEED_RANGE,
 ) -> dict[str, Any]:
     """Combine persisted seed records into summary, manifest, and completion log."""
-    verify_frozen_generator()
     out = Path(out_dir)
+    if (out / "SHA256SUMS").exists():
+        verify_sha256sums(out)
+    verify_frozen_generator()
     records, load_errors = load_seed_records(out / "seeds")
     summary = evaluate_acceptance(
         records,
